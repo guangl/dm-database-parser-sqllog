@@ -59,7 +59,7 @@ impl AsyncLogParser {
 
     /// 在阻塞线程池中解析日志文件，返回所有匹配的记录。
     ///
-    /// 行为与同步 [`LogIterator`](crate::parser::mod::LogIterator) 一致：
+    /// 行为与同步 [`LogIterator`](crate::LogIterator) 一致：
     /// 任意一条记录解析失败即返回 `Err`，不会静默丢弃错误记录。
     ///
     /// # 错误

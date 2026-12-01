@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [3.0.0-dev.2] - 2026-12-02
 
-- 新增 `records(path)?` 快捷入口，使用默认编码探测并逐条返回记录。CSV 导出示例使用 `ExecutionTime::into_parts()` 将原始耗时和单位分别写入 `exec_time` 和 `exec_time_unit`。
+- 新增 `records(path)?` 快捷入口，使用默认编码探测并逐条返回记录。
+- `ExecutionTime::into_parts()` 返回原始耗时数值和单位。CSV 示例将原来的 `exec_time_ms` 列改为 `exec_time` 和 `exec_time_unit`。例如 `800(us)` 导出为 `800,us`，原始指标缺失时两列留空。
+- 与 dev.1 在同机交替测试，两种日志各 5 万条，预热后计时 30 轮。单行和混合多行解析平均耗时分别增加 1.03% 和 0.09%，导出混合日志至空设备的平均耗时减少 52.58%。[测试记录](https://github.com/guangl/dm-database-parser-sqllog/pull/19)
 
 ## [3.0.0-dev.1]
 

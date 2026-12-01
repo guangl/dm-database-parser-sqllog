@@ -211,7 +211,7 @@ impl FilterBuilder {
 
     /// 执行时间大于等于 min_ms 毫秒（含边界，FILTER-06）。
     ///
-    /// 与 [`LogIterator::filter_by_exec_time`] 语义一致（`>=`）。
+    /// 与 [`LogIterator::filter_by_exec_time`](crate::LogIterator::filter_by_exec_time) 语义一致（`>=`）。
     /// 参数单位为毫秒；f32 精度约 7 位有效数字。
     pub fn exec_time_gte(self, min_ms: f32) -> Self {
         self.add(move |r| r.exectime >= min_ms)

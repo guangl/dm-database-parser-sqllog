@@ -1,0 +1,75 @@
+---
+title: 达梦 SQL 日志解析库使用指南
+lang: zh-CN
+---
+
+# 达梦 SQL 日志解析库使用指南
+
+`dm-database-parser-sqllog` 是一个 Rust 库，可以从达梦 SQL 日志逐条读取 SQL、执行耗时及会话信息。以下示例适用于预发布版 `3.0.0-dev.2`。
+
+## 安装并读取日志
+
+在 Rust 项目中运行：
+
+```sh
+cargo add dm-database-parser-sqllog@=3.0.0-dev.2
+```
+
+下面的程序自动探测文件编码，逐条输出有耗时指标的 SQL。第一个 `?` 处理文件打开和编码探测错误，循环中的 `?` 处理当前记录的错误。
+
+```rust
+use dm_database_parser_sqllog::{ParseError, records};
+
+fn main() -> Result<(), ParseError> {
+    for result in records("sqllog.txt")? {
+        let log = result?;
+        if let Some(time) = log.source_exectime {
+            let (value, unit) = time.into_parts();
+            println!("{} | {value} {unit} | {}", log.ts, log.sql);
+        }
+    }
+    Ok(())
+}
+```
+
+## 选择耗时字段
+
+展示或导出日志时，使用 `source_exectime` 保留原始单位。跨记录筛选慢 SQL 时，使用以毫秒计的 `exectime`。同一文件可以同时包含微秒和毫秒记录。
+
+| 日志中的 EXECTIME | 原始数值 | 原始单位 | exectime（毫秒） |
+| --- | ---: | --- | ---: |
+| `800(us)` | 800 | us | 0.8 |
+| `1.5(ms)` | 1.5 | ms | 1.5 |
+| `0(us)` | 0 | us | 0 |
+| 缺失 | 空 | 空 | 0 |
+
+`source_exectime` 在指标缺失、数值无效或单位未知时返回 `None`。从仓库根目录运行下列示例，可将数值和单位分别写入 CSV 的 `exec_time` 和 `exec_time_unit` 两列。这两列在 `None` 时留空。
+
+```sh
+cargo run --release --example batch_export -- sqllog.txt > records.csv
+```
+
+## 筛选慢 SQL 并保留解析错误
+
+下例保留耗时至少 100 ms 的记录。遇到格式错误时，会报告错误并继续处理后续可读记录。
+
+```rust
+use dm_database_parser_sqllog::{FilterBuilder, ParseError, records};
+
+fn main() -> Result<(), ParseError> {
+    let slow = FilterBuilder::new().exec_time_gte(100.0).build();
+    for result in records("sqllog.txt")?.apply_filter_keep_errors(slow) {
+        match result {
+            Ok(log) => println!("{} ms | {}", log.exectime, log.sql),
+            Err(err) => eprintln!("{err}"),
+        }
+    }
+    Ok(())
+}
+```
+
+## 版本与接口
+
+从 2.x 升级时，如果业务代码通过结构体字面量创建 `Sqllog`，需要补上 `source_exectime` 字段。手动创建且没有原始耗时的记录可填 `None`。已有的毫秒过滤阈值可以继续使用。
+
+[API 文档](https://docs.rs/dm-database-parser-sqllog/3.0.0-dev.2/dm_database_parser_sqllog/) · [变更日志](https://github.com/guangl/dm-database-parser-sqllog/blob/main/CHANGELOG.md) · [crates.io](https://crates.io/crates/dm-database-parser-sqllog/3.0.0-dev.2)
