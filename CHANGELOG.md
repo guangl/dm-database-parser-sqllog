@@ -2,7 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.0.0-dev.2] - 2026-12-02
+
+- 新增 `records(path)?` 快捷入口，使用默认编码探测并逐条返回记录。CSV 导出示例使用 `ExecutionTime::into_parts()` 将原始耗时和单位分别写入 `exec_time` 和 `exec_time_unit`。
+
+## [3.0.0-dev.1]
 
 - `Sqllog::source_exectime` 保存 EXECTIME 的原始值及 `(ms)` 或 `(us)` 单位，包含显式零耗时。已有毫秒过滤仍使用 `Sqllog::exectime`。直接构造 `Sqllog` 的调用方需补充新字段。
 

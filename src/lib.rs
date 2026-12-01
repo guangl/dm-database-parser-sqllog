@@ -15,14 +15,13 @@
 //!
 //! ### 示例 1：基础迭代
 //!
-//! 使用 `LogParserBuilder` 构建解析器，遍历所有 SQL 记录并打印时间戳和 SQL 语句体。
+//! 使用 `records` 打开文件，逐条读取 SQL 记录。
 //!
 //! ```rust,no_run
-//! use dm_database_parser_sqllog::LogParserBuilder;
+//! use dm_database_parser_sqllog::records;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let parser = LogParserBuilder::new("sqllog.txt").build()?;
-//! for result in parser.iter()? {
+//! for result in records("sqllog.txt")? {
 //!     let record = result?;
 //!     println!("时间戳: {}", record.ts);
 //!     println!("SQL: {}", record.sql);
@@ -37,11 +36,10 @@
 //! 后，日志中的 `EXECTIME: 100000(us)` 也会命中该阈值。
 //!
 //! ```rust,no_run
-//! use dm_database_parser_sqllog::LogParserBuilder;
+//! use dm_database_parser_sqllog::records;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let parser = LogParserBuilder::new("sqllog.txt").build()?;
-//! for record in parser.iter()?.filter_by_exec_time(100.0) {
+//! for record in records("sqllog.txt")?.filter_by_exec_time(100.0) {
 //!     let sqllog = record?;
 //!     println!("{}ms - {}", sqllog.exectime, sqllog.sql);
 //! }
@@ -51,15 +49,14 @@
 //!
 //! ### 示例 3：批量导出
 //!
-//! 收集所有记录，提取元数据字段和 SQL 语句体。
+//! 逐条输出记录的时间戳、用户名和 SQL 语句体。
 //!
 //! ```rust,no_run
-//! use dm_database_parser_sqllog::LogParserBuilder;
+//! use dm_database_parser_sqllog::records;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let parser = LogParserBuilder::new("sqllog.txt").build()?;
-//! let records: Vec<_> = parser.iter()?.filter_map(|r| r.ok()).collect();
-//! for sqllog in &records {
+//! for result in records("sqllog.txt")? {
+//!     let sqllog = result?;
 //!     println!("{} | {} | {}", sqllog.ts, sqllog.username, sqllog.sql);
 //! }
 //! # Ok(())
@@ -94,3 +91,11 @@ pub use record::{DurationValue, ExecutionTime, Sqllog};
 pub mod async_api;
 #[cfg(feature = "async")]
 pub use async_api::{AsyncError, AsyncLogParser};
+
+/// 打开 SQL 日志文件，自动探测编码并按顺序返回记录。
+///
+/// 文件打开或编码探测时的 I/O 错误由本函数返回。读取和解析记录时的错误由迭代器返回。
+/// 需要指定编码时可使用 [`LogParserBuilder`]。
+pub fn records(path: impl AsRef<std::path::Path>) -> Result<LogIterator, ParseError> {
+    LogParserBuilder::new(path).build()?.iter()
+}
