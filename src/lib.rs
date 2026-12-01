@@ -4,7 +4,7 @@
 //!
 //! ## 功能特性
 //!
-//! - **高性能解析**: 使用内存映射和预编译模式优化性能
+//! - **高性能解析**: 使用缓冲读取逐条解析日志
 //! - **简洁的 API**: 所有字段在解析时一次性填充，直接访问
 //! - **完整的类型安全**: 使用强类型结构表示日志数据
 //! - **详细的错误信息**: 提供清晰的错误类型和消息
@@ -47,9 +47,9 @@
 //! # }
 //! ```
 //!
-//! ### 示例 3：批量导出
+//! ### 示例 3：读取日志中的耗时和单位
 //!
-//! 逐条输出记录的时间戳、用户名和 SQL 语句体。
+//! [`Sqllog::source_exectime`] 保存日志中的原始单位。
 //!
 //! ```rust,no_run
 //! use dm_database_parser_sqllog::records;
@@ -57,7 +57,10 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! for result in records("sqllog.txt")? {
 //!     let sqllog = result?;
-//!     println!("{} | {} | {}", sqllog.ts, sqllog.username, sqllog.sql);
+//!     if let Some(time) = sqllog.source_exectime {
+//!         let (value, unit) = time.into_parts();
+//!         println!("{} | {value} {unit} | {}", sqllog.ts, sqllog.sql);
+//!     }
 //! }
 //! # Ok(())
 //! # }

@@ -10,6 +10,8 @@
 
 > **注意：** 本库与达梦数据库 sqllog 的输出格式绑定，**不同版本的达梦数据库可能产生格式不同的日志文件**，字段顺序、分隔符或新增字段均可能导致解析失败或字段错位。本仓库已停止维护，不再跟进格式变更或处理新的解析问题。
 
+[中文使用指南](https://guangl.github.io/dm-database-parser-sqllog/) · [版本变更](CHANGELOG.md)
+
 ## 安装
 
 ```toml
@@ -88,11 +90,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 批量导出
 
-运行 `cargo run --example batch_export -- sqllog.txt > records.csv` 可逐条导出 CSV。`exec_time` 和 `exec_time_unit` 分别保存耗时数值和日志单位。例如，`800(us)` 写作 `800,us`，`1.5(ms)` 写作 `1.5,ms`。耗时缺失或无法识别时，两列留空。
+从本仓库根目录运行 `cargo run --example batch_export -- sqllog.txt > records.csv` 可逐条导出 CSV。`exec_time` 和 `exec_time_unit` 分别保存耗时数值和日志单位。例如，`800(us)` 写作 `800,us`，`1.5(ms)` 写作 `1.5,ms`。耗时缺失或无法识别时，两列留空。
 
 ## 主要特点
 
-- **FilterBuilder**：56 个链式谓词方法，覆盖 14 个字段，AND 语义组合
+- **FilterBuilder**：支持链式组合字段过滤条件，AND 语义组合
 - **AsyncLogParser**：可选 `async` feature，基于 tokio 的异步解析接口
 - **简洁直接**：所有字段在 `Sqllog` 上直接访问，无需调用方法解析
 - **零 unsafe**：全 safe Rust 实现
@@ -129,11 +131,10 @@ pub struct Sqllog {
 - `LogParserBuilder::new(path).encoding_hint(hint).build()` — 构建同步解析器
 - `parser.iter()` — 打开日志文件，成功后返回逐条产生 `Result<Sqllog, ParseError>` 的迭代器
 - `.skip_errors()` / `.filter_by_exec_time(ms)` / `.filter_by_sql_contains(pattern)` / `.apply_filter(filter)` — 链式过滤
-- `FilterBuilder::new().<field_predicate>()....build()` — 构建组合过滤器（56 个谓词方法）
+- `FilterBuilder::new().<field_predicate>()....build()` — 构建组合过滤器
 - `AsyncLogParser::new(path).with_filter(filter).parse().await` — 异步批量解析（`features = ["async"]`）
-- `parse_record(&[u8])` — 独立解析函数
 
-完整文档见 [docs.rs/dm-database-parser-sqllog](https://docs.rs/dm-database-parser-sqllog)。
+完整文档见 [docs.rs/dm-database-parser-sqllog](https://docs.rs/dm-database-parser-sqllog/3.0.0-dev.2/dm_database_parser_sqllog/)。
 
 ## 许可证
 
