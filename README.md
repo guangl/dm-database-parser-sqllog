@@ -14,27 +14,28 @@
 
 ```toml
 [dependencies]
-dm-database-parser-sqllog = "2.0.5"
+dm-database-parser-sqllog = "3.0.0-dev.2"
 ```
 
 使用下方异步示例时，依赖配置如下。
 
 ```toml
 [dependencies]
-dm-database-parser-sqllog = { version = "2.0.5", features = ["async"] }
+dm-database-parser-sqllog = { version = "3.0.0-dev.2", features = ["async"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
 ## 快速开始
 
+以下示例使用 3.0.0-dev.2 预发布版。
+
 ### 基础解析
 
 ```rust,no_run
-use dm_database_parser_sqllog::LogParserBuilder;
+use dm_database_parser_sqllog::records;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    for result in parser.iter()? {
+    for result in records("sqllog.txt")? {
         match result {
             Ok(sqllog) => println!("{} | {} | {}", sqllog.ts, sqllog.username, sqllog.sql),
             Err(e) => eprintln!("解析错误: {}", e),
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### FilterBuilder 过滤
 
 ```rust,no_run
-use dm_database_parser_sqllog::{LogParserBuilder, FilterBuilder};
+use dm_database_parser_sqllog::{FilterBuilder, records};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = FilterBuilder::new()
@@ -56,8 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sql_contains("SELECT")
         .build();
 
-    let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    for record in parser.iter()?.apply_filter(filter) {
+    for record in records("sqllog.txt")?.apply_filter(filter) {
         let sqllog = record?;
         println!("{}ms - {}", sqllog.exectime, sqllog.sql);
     }
@@ -88,19 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 批量导出
 
-```rust,no_run
-use dm_database_parser_sqllog::LogParserBuilder;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    let records: Vec<_> = parser.iter()?.filter_map(|r| r.ok()).collect();
-    for sqllog in &records {
-        println!("{} | {} | {} | {}ms",
-            sqllog.ts, sqllog.username, sqllog.sql, sqllog.exectime);
-    }
-    Ok(())
-}
-```
+运行 `cargo run --example batch_export -- sqllog.txt > records.csv` 可逐条导出 CSV。`exec_time` 和 `exec_time_unit` 分别保存耗时数值和日志单位。例如，`800(us)` 写作 `800,us`，`1.5(ms)` 写作 `1.5,ms`。耗时缺失或无法识别时，两列留空。
 
 ## 主要特点
 
@@ -129,6 +117,7 @@ pub struct Sqllog {
     pub client_ip: String,      // 客户端 IP
     pub sql: String,            // SQL 语句体
     pub exectime: f32,          // 执行时间 (ms)
+    pub source_exectime: Option<ExecutionTime>, // 原始耗时，可用 into_parts() 取出数值和单位
     pub rowcount: u32,          // 影响行数
     pub exec_id: i64,           // 执行 ID
 }
@@ -136,6 +125,7 @@ pub struct Sqllog {
 
 ## API 概览
 
+- `records(path)` — 自动探测编码，逐条读取日志
 - `LogParserBuilder::new(path).encoding_hint(hint).build()` — 构建同步解析器
 - `parser.iter()` — 打开日志文件，成功后返回逐条产生 `Result<Sqllog, ParseError>` 的迭代器
 - `.skip_errors()` / `.filter_by_exec_time(ms)` / `.filter_by_sql_contains(pattern)` / `.apply_filter(filter)` — 链式过滤

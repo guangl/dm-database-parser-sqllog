@@ -9,6 +9,15 @@ pub enum DurationValue {
     Fractional(f64),
 }
 
+impl std::fmt::Display for DurationValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(value) => value.fmt(f),
+            Self::Fractional(value) => value.fmt(f),
+        }
+    }
+}
+
 impl DurationValue {
     fn parse(text: &str) -> Option<Self> {
         text.parse::<i64>().map(Self::Integer).ok().or_else(|| {
@@ -40,6 +49,16 @@ impl DurationValue {
 pub enum ExecutionTime {
     Milliseconds(DurationValue),
     Microseconds(DurationValue),
+}
+
+impl ExecutionTime {
+    /// 返回日志中的耗时数值及单位（`ms` 或 `us`）。
+    pub fn into_parts(self) -> (DurationValue, &'static str) {
+        match self {
+            Self::Milliseconds(value) => (value, "ms"),
+            Self::Microseconds(value) => (value, "us"),
+        }
+    }
 }
 
 /// SQL 日志记录

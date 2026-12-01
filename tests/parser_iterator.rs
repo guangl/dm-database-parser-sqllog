@@ -1,4 +1,4 @@
-use dm_database_parser_sqllog::LogParserBuilder;
+use dm_database_parser_sqllog::{LogParserBuilder, records};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -11,8 +11,7 @@ fn iterator_handles_crlf_and_eof_without_newline() {
         "2025-11-17 16:09:42.123 (EP[0] sess:2 thrd:3 user:u trxid:3 stmt:4 appname:app) SELECT 2";
     write!(file, "{}{}", rec1, rec2_no_nl).unwrap();
 
-    let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let mut it = parser.iter().unwrap();
+    let mut it = records(file.path()).unwrap();
 
     let r1 = it.next().unwrap().unwrap();
     assert_eq!(r1.ts, "2025-11-17 16:09:41.123");

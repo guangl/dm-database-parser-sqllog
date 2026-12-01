@@ -1,6 +1,7 @@
 //! batch_export -- 将 SQL 日志导出为 CSV 格式到 stdout
 
 use std::env;
+use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::args().nth(1).unwrap_or_else(|| {
@@ -9,27 +10,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     });
 
-    let parser = dm_database_parser_sqllog::LogParserBuilder::new(&path).build()?;
+    let records = dm_database_parser_sqllog::records(path)?;
 
-    println!("timestamp,username,sql,exec_time_ms");
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    writeln!(output, "timestamp,username,sql,exec_time,exec_time_unit")?;
 
-    for result in parser.iter().unwrap() {
+    for result in records {
         let record = result?;
-
-        let ts = &record.ts;
-        let username = &record.username;
-        let sql = &record.sql;
-        let exec_time_ms = record.exectime as u64;
-
-        println!(
-            "{},{},{},{}",
-            csv_quote(ts),
-            csv_quote(username),
-            csv_quote(sql),
-            exec_time_ms,
-        );
+        write!(
+            output,
+            "{},{},{},",
+            csv_quote(&record.ts),
+            csv_quote(&record.username),
+            csv_quote(&record.sql),
+        )?;
+        match record.source_exectime {
+            Some(time) => {
+                let (value, unit) = time.into_parts();
+                writeln!(output, "{value},{unit}")?;
+            }
+            None => writeln!(output, ",")?,
+        }
     }
-
+    output.flush()?;
     Ok(())
 }
 
