@@ -14,10 +14,15 @@
 
 ```toml
 [dependencies]
-dm-database-parser-sqllog = "2.0.0"
+dm-database-parser-sqllog = "2.0.5"
+```
 
-# 若需要 async 支持
-dm-database-parser-sqllog = { version = "2.0.0", features = ["async"] }
+使用下方异步示例时，依赖配置如下。
+
+```toml
+[dependencies]
+dm-database-parser-sqllog = { version = "2.0.5", features = ["async"] }
+tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
 ## 快速开始
@@ -29,7 +34,7 @@ use dm_database_parser_sqllog::LogParserBuilder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    for result in parser.iter() {
+    for result in parser.iter()? {
         match result {
             Ok(sqllog) => println!("{} | {} | {}", sqllog.ts, sqllog.username, sqllog.sql),
             Err(e) => eprintln!("解析错误: {}", e),
@@ -47,12 +52,12 @@ use dm_database_parser_sqllog::{LogParserBuilder, FilterBuilder};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = FilterBuilder::new()
         .username_eq("SYSDBA")
-        .exectime_gt(100.0)
+        .exec_time_gt(100.0)
         .sql_contains("SELECT")
         .build();
 
     let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    for record in parser.iter().apply_filter(filter) {
+    for record in parser.iter()?.apply_filter(filter) {
         let sqllog = record?;
         println!("{}ms - {}", sqllog.exectime, sqllog.sql);
     }
@@ -65,10 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust,no_run
 use dm_database_parser_sqllog::{AsyncLogParser, FilterBuilder};
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = FilterBuilder::new()
-        .exectime_gt(50.0)
+        .exec_time_gt(50.0)
         .build();
 
     let records = AsyncLogParser::new("sqllog.txt")
@@ -88,7 +93,7 @@ use dm_database_parser_sqllog::LogParserBuilder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parser = LogParserBuilder::new("sqllog.txt").build()?;
-    let records: Vec<_> = parser.iter().filter_map(|r| r.ok()).collect();
+    let records: Vec<_> = parser.iter()?.filter_map(|r| r.ok()).collect();
     for sqllog in &records {
         println!("{} | {} | {} | {}ms",
             sqllog.ts, sqllog.username, sqllog.sql, sqllog.exectime);
@@ -107,6 +112,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **错误处理**：`ParseError` 包含行号和原始数据，便于调试
 
 ## Sqllog 字段
+
+开启 `EXECTIME_PREC_FLAG` 后，解析器会按每条记录的 `EXECTIME` 单位将微秒换算为毫秒。例如，`1500(us)` 和 `1.5(ms)` 的 `Sqllog::exectime` 都是 `1.5`，耗时过滤阈值也统一使用毫秒。
 
 ```rust
 pub struct Sqllog {
@@ -130,7 +137,7 @@ pub struct Sqllog {
 ## API 概览
 
 - `LogParserBuilder::new(path).encoding_hint(hint).build()` — 构建同步解析器
-- `parser.iter()` — 顺序迭代，返回 `Result<Sqllog, ParseError>`
+- `parser.iter()` — 打开日志文件，成功后返回逐条产生 `Result<Sqllog, ParseError>` 的迭代器
 - `.skip_errors()` / `.filter_by_exec_time(ms)` / `.filter_by_sql_contains(pattern)` / `.apply_filter(filter)` — 链式过滤
 - `FilterBuilder::new().<field_predicate>()....build()` — 构建组合过滤器（56 个谓词方法）
 - `AsyncLogParser::new(path).with_filter(filter).parse().await` — 异步批量解析（`features = ["async"]`）

@@ -43,7 +43,7 @@ pub struct Sqllog {
     pub sql: String,
 
     // ── 性能指标 ──
-    /// 执行时间（毫秒），无指标时为 0.0
+    /// 执行时间（毫秒）。日志中的微秒值会换算为毫秒，无指标时为 0.0。
     pub exectime: f32,
 
     /// 影响的行数，无指标时为 0
@@ -165,10 +165,14 @@ pub(crate) fn parse_indicators_from_bytes(ind: &[u8]) -> (f32, u32, i64) {
             if colon_pos >= 8 && &ind[colon_pos - 8..colon_pos] == b"EXECTIME" {
                 let ss = colon_pos + 1;
                 if let Some(pi) = memchr(b'(', &ind[ss..]) {
-                    let val_bytes = &ind[ss..ss + pi];
-                    let val_str = String::from_utf8_lossy(val_bytes).trim_ascii().to_string();
-                    if let Ok(t) = val_str.parse::<f32>() {
-                        exectime = t;
+                    let unit_start = ss + pi;
+                    if let Ok(value) = str::from_utf8(ind[ss..unit_start].trim_ascii()) {
+                        exectime = if ind[unit_start..].starts_with(b"(us)") {
+                            value.parse::<f64>().map(|us| (us / 1000.0) as f32)
+                        } else {
+                            value.parse::<f32>()
+                        }
+                        .unwrap_or_default();
                     }
                 }
                 break;

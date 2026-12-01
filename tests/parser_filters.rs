@@ -4,6 +4,27 @@ use tempfile::NamedTempFile;
 
 #[test]
 #[cfg(not(miri))]
+fn mixed_exec_time_units_use_millisecond_thresholds() {
+    let mut file = NamedTempFile::new().unwrap();
+    for (id, time) in [(1, "0.5(ms)"), (2, "500(us)"), (3, "499.5(us)")] {
+        writeln!(file, "2025-11-17 16:09:41.100 (EP[0] sess:1 thrd:2 user:u trxid:3 stmt:4 appname:a) SELECT {id} EXECTIME: {time} ROWCOUNT: 1(rows) EXEC_ID: {id}.").unwrap();
+    }
+
+    let parser = LogParserBuilder::new(file.path()).build().unwrap();
+    let records: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .filter_by_exec_time(0.5)
+        .map(|result| {
+            let record = result.unwrap();
+            (record.exec_id, record.exectime)
+        })
+        .collect();
+    assert_eq!(records, [(1, 0.5), (2, 0.5)]);
+}
+
+#[test]
+#[cfg(not(miri))]
 fn test_filter_by_exec_time_filters_low_exec_time() {
     let mut file = NamedTempFile::new().unwrap();
     let r1 = "2025-11-17 16:09:41.100 (EP[0] sess:1 thrd:2 user:u trxid:3 stmt:4 appname:a) SELECT 1 EXECTIME: 5(ms) ROWCOUNT: 1(rows) EXEC_ID: 1.\n";
