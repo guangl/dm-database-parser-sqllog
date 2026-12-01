@@ -210,7 +210,8 @@ pub(super) fn parse_record_with_hint(
     };
 
     // 解析性能指标
-    let (exectime, rowcount, exec_id) = record::parse_indicators_from_bytes(ind_bytes);
+    let (exectime, source_exectime, rowcount, exec_id) =
+        record::parse_indicators_from_bytes(ind_bytes);
 
     Ok(Sqllog {
         ts,
@@ -225,6 +226,7 @@ pub(super) fn parse_record_with_hint(
         client_ip,
         sql,
         exectime,
+        source_exectime,
         rowcount,
         exec_id,
     })

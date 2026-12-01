@@ -288,6 +288,7 @@ mod tests {
             client_ip: "10.0.0.1".to_string(),
             sql: "SELECT * FROM users".to_string(),
             exectime: 150.0,
+            source_exectime: None,
             rowcount: 10,
             exec_id: 999,
         }

@@ -176,6 +176,7 @@ fn test_filter_send_sync_across_threads() {
         client_ip: String::new(),
         sql: "SELECT * FROM users".to_string(),
         exectime: 150.0,
+        source_exectime: None,
         rowcount: 1,
         exec_id: 1,
     };
@@ -263,6 +264,7 @@ fn test_filter_matches_directly() {
         client_ip: String::new(),
         sql: "UPDATE t SET x=1".to_string(),
         exectime: 500.0,
+        source_exectime: None,
         rowcount: 10,
         exec_id: 42,
     };

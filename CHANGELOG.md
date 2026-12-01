@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- `Sqllog::source_exectime` 保存 EXECTIME 的原始值及 `(ms)` 或 `(us)` 单位，包含显式零耗时。已有毫秒过滤仍使用 `Sqllog::exectime`。直接构造 `Sqllog` 的调用方需补充新字段。
+
+## [2.0.5] - 2026-12-01
+
+### Fixed
+
+- 修复开启 `EXECTIME_PREC_FLAG` 后，微秒耗时被当作毫秒、放大 1000 倍的问题。解析器逐条识别 `(ms)` 和 `(us)`，支持同一文件混用两种单位。`Sqllog::exectime` 和耗时过滤阈值均使用毫秒。
+
 ## [2.0.1] - 2026-05-31
 
 ### Changed

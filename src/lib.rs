@@ -33,7 +33,8 @@
 //!
 //! ### 示例 2：过滤慢查询
 //!
-//! 使用 `filter_by_exec_time(100.0)` 过滤出执行时间 >= 100ms 的慢查询。
+//! `filter_by_exec_time(100.0)` 保留耗时至少 100 毫秒的记录。开启 `EXECTIME_PREC_FLAG`
+//! 后，日志中的 `EXECTIME: 100000(us)` 也会命中该阈值。
 //!
 //! ```rust,no_run
 //! use dm_database_parser_sqllog::LogParserBuilder;
@@ -87,7 +88,7 @@ pub(crate) mod record;
 pub use error::ParseError;
 pub use filter::{Filter, FilterBuilder};
 pub use parser::{FileEncodingHint, LogIterator, LogParser, LogParserBuilder};
-pub use record::Sqllog;
+pub use record::{DurationValue, ExecutionTime, Sqllog};
 
 #[cfg(feature = "async")]
 pub mod async_api;
