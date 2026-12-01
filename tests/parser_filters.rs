@@ -1,4 +1,4 @@
-use dm_database_parser_sqllog::LogParserBuilder;
+use dm_database_parser_sqllog::{DurationValue, ExecutionTime, LogParserBuilder};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -17,10 +17,12 @@ fn mixed_exec_time_units_use_millisecond_thresholds() {
         .filter_by_exec_time(0.5)
         .map(|result| {
             let record = result.unwrap();
-            (record.exec_id, record.exectime)
+            (record.exec_id, record.exectime, record.source_exectime)
         })
         .collect();
-    assert_eq!(records, [(1, 0.5), (2, 0.5)]);
+    let ms = ExecutionTime::Milliseconds(DurationValue::Fractional(0.5));
+    let us = ExecutionTime::Microseconds(DurationValue::Integer(500));
+    assert_eq!(records, [(1, 0.5, Some(ms)), (2, 0.5, Some(us))]);
 }
 
 #[test]

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- `Sqllog::source_exectime` 保存 EXECTIME 的原始值及 `(ms)` 或 `(us)` 单位，包含显式零耗时。已有毫秒过滤仍使用 `Sqllog::exectime`。直接构造 `Sqllog` 的调用方需补充新字段。
+
 ## [2.0.5] - 2026-12-01
 
 ### Fixed

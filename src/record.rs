@@ -2,6 +2,46 @@ use atoi::atoi;
 use memchr::memchr;
 use memchr::memrchr;
 
+/// EXECTIME 的原始数值。整数日志直接解析为 i64，以保留所有有效位。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DurationValue {
+    Integer(i64),
+    Fractional(f64),
+}
+
+impl DurationValue {
+    fn parse(text: &str) -> Option<Self> {
+        text.parse::<i64>().map(Self::Integer).ok().or_else(|| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(Self::Fractional)
+        })
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Integer(value) => value as f64,
+            Self::Fractional(value) => value,
+        }
+    }
+
+    /// 在原始单位内四舍五入到整数，超出 i64 范围时取边界值。
+    pub fn rounded(self) -> i64 {
+        match self {
+            Self::Integer(value) => value,
+            Self::Fractional(value) => value.round() as i64,
+        }
+    }
+}
+
+/// 日志 EXECTIME 指标的数值与原始单位。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExecutionTime {
+    Milliseconds(DurationValue),
+    Microseconds(DurationValue),
+}
+
 /// SQL 日志记录
 ///
 /// 表示一条完整的 SQL 日志记录，所有字段在解析时一次性填充。
@@ -45,6 +85,9 @@ pub struct Sqllog {
     // ── 性能指标 ──
     /// 执行时间（毫秒）。日志中的微秒值会换算为毫秒，无指标时为 0.0。
     pub exectime: f32,
+
+    /// 未统一单位的执行耗时。缺失、无效或未知单位时为 None。
+    pub source_exectime: Option<ExecutionTime>,
 
     /// 影响的行数，无指标时为 0
     pub rowcount: u32,
@@ -148,12 +191,13 @@ pub(crate) fn parse_meta_from_bytes(
 /// 解析性能指标：从 indicators 字节切片中提取 EXECTIME, ROWCOUNT, EXEC_ID。
 ///
 /// 使用 memchr 扫描 ':' 和 '(' 定界符。
-pub(crate) fn parse_indicators_from_bytes(ind: &[u8]) -> (f32, u32, i64) {
+pub(crate) fn parse_indicators_from_bytes(ind: &[u8]) -> (f32, Option<ExecutionTime>, u32, i64) {
     if ind.is_empty() {
-        return (0.0, 0, 0);
+        return (0.0, None, 0, 0);
     }
 
     let mut exectime: f32 = 0.0;
+    let mut source_exectime = None;
     let mut rowcount: u32 = 0;
     let mut exec_id: i64 = 0;
 
@@ -166,13 +210,19 @@ pub(crate) fn parse_indicators_from_bytes(ind: &[u8]) -> (f32, u32, i64) {
                 let ss = colon_pos + 1;
                 if let Some(pi) = memchr(b'(', &ind[ss..]) {
                     let unit_start = ss + pi;
-                    if let Ok(value) = str::from_utf8(ind[ss..unit_start].trim_ascii()) {
-                        exectime = if ind[unit_start..].starts_with(b"(us)") {
-                            value.parse::<f64>().map(|us| (us / 1000.0) as f32)
-                        } else {
-                            value.parse::<f32>()
+                    if let Ok(text) = str::from_utf8(ind[ss..unit_start].trim_ascii()) {
+                        let unit = &ind[unit_start..];
+                        if let Some(value) = DurationValue::parse(text) {
+                            if unit.starts_with(b"(us)") {
+                                source_exectime = Some(ExecutionTime::Microseconds(value));
+                                exectime = (value.as_f64() / 1000.0) as f32;
+                            } else {
+                                exectime = value.as_f64() as f32;
+                                if unit.starts_with(b"(ms)") {
+                                    source_exectime = Some(ExecutionTime::Milliseconds(value));
+                                }
+                            }
                         }
-                        .unwrap_or_default();
                     }
                 }
                 break;
@@ -228,7 +278,7 @@ pub(crate) fn parse_indicators_from_bytes(ind: &[u8]) -> (f32, u32, i64) {
         }
     }
 
-    (exectime, rowcount, exec_id)
+    (exectime, source_exectime, rowcount, exec_id)
 }
 
 /// 在 indicator 字节中查找分割点（body 结束、indicators 开始的位置）。
@@ -289,8 +339,8 @@ pub(crate) fn find_indicators_split(data: &[u8]) -> usize {
         Some(pos) => {
             let split = window_start + pos;
             // 验证守卫：假阳性时返回全文
-            let (_exectime, _rowcount, exec_id) = parse_indicators_from_bytes(&data[split..]);
-            if exec_id != 0 || _exectime != 0.0 || _rowcount != 0 {
+            let (ms, source_time, rowcount, exec_id) = parse_indicators_from_bytes(&data[split..]);
+            if source_time.is_some() || ms != 0.0 || rowcount != 0 || exec_id != 0 {
                 split
             } else {
                 len
