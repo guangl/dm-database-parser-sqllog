@@ -34,3 +34,64 @@ pub enum ParseError {
     #[error("IO error: {0}")]
     IoError(String),
 }
+
+/// 失败的 I/O 操作。每种操作对应一个跨平台的项目错误码。
+#[derive(Clone, Copy, Debug)]
+pub enum IoOperation {
+    /// 打开输入日志。
+    Open,
+    /// 读取输入日志或编码样本。
+    Read,
+    /// 在输入日志中定位。
+    Seek,
+    /// 创建或写入输出。
+    Write,
+    /// 刷新缓冲输出。
+    Flush,
+}
+
+impl IoOperation {
+    /// 在失败处记一条 ERROR 日志，并返回包含同一诊断的错误。
+    pub fn report(self, target: &std::path::Path, source: std::io::Error) -> ParseError {
+        use std::io::ErrorKind;
+
+        let (code, description, default_action) = match self {
+            Self::Open => ("SQLLOG-IO-001", "打开输入失败", "检查输入路径及挂载状态"),
+            Self::Read => (
+                "SQLLOG-IO-002",
+                "读取输入失败",
+                "检查输入卷，从可读的完整副本重试",
+            ),
+            Self::Seek => (
+                "SQLLOG-IO-003",
+                "输入定位失败",
+                "将完整输入保存为可定位的普通文件再解析",
+            ),
+            Self::Write => (
+                "SQLLOG-IO-004",
+                "写入输出失败",
+                "检查输出卷或下游进程后重新生成",
+            ),
+            Self::Flush => (
+                "SQLLOG-IO-005",
+                "刷新输出失败",
+                "检查输出卷或下游进程后重新生成",
+            ),
+        };
+        let action = match source.kind() {
+            ErrorKind::NotFound => "检查路径、父目录和挂载点是否存在",
+            ErrorKind::PermissionDenied => "检查运行账号的文件、目录和共享访问权限",
+            ErrorKind::StorageFull => "释放目标卷空间或改用有空间的目录",
+            ErrorKind::QuotaExceeded => "检查运行账号和目标目录的存储配额",
+            ErrorKind::ReadOnlyFilesystem => "改用可写的目标目录",
+            ErrorKind::BrokenPipe => "检查下游是否提前退出，需要完整输出时重新导出",
+            ErrorKind::IsADirectory | ErrorKind::NotADirectory => "核对路径中的目录和文件名",
+            _ => default_action,
+        };
+        let diagnostic = ParseError::IoError(format!(
+            "[{code}] {description} target={target:?}；{source}；{action}"
+        ));
+        log::error!(target: "dm_database_parser_sqllog::io", "{diagnostic}");
+        diagnostic
+    }
+}

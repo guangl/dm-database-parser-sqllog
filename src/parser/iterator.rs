@@ -1,7 +1,8 @@
 use std::fs::File;
+use std::path::PathBuf;
 use std::io::{BufRead, BufReader};
 
-use crate::error::ParseError;
+use crate::error::{IoOperation, ParseError};
 use crate::filter::adapter;
 use crate::filter::builder::Filter;
 use crate::parser::encoding::FileEncodingHint;
@@ -42,6 +43,7 @@ fn trailing_newline_len(s: &[u8]) -> usize {
 /// 内部使用 `BufReader` 逐行读取，内存峰值约等于单条最大记录的大小。
 pub struct LogIterator {
     reader: BufReader<File>,
+    path: PathBuf,
     encoding: FileEncodingHint,
     pending: Vec<u8>,
     pending_line_number: u64,
@@ -51,9 +53,10 @@ pub struct LogIterator {
 }
 
 impl LogIterator {
-    pub(super) fn new(file: File, encoding: FileEncodingHint) -> Self {
+    pub(super) fn new(file: File, path: PathBuf, encoding: FileEncodingHint) -> Self {
         Self {
             reader: BufReader::new(file),
+            path,
             encoding,
             pending: Vec::new(),
             pending_line_number: 1,
@@ -115,7 +118,7 @@ impl Iterator for LogIterator {
                 Ok(n) => n,
                 Err(e) => {
                     self.done = true;
-                    return Some(Err(ParseError::IoError(e.to_string())));
+                    return Some(Err(IoOperation::Read.report(&self.path, e)));
                 }
             };
 

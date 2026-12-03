@@ -3,9 +3,17 @@
 //! 用法：`cargo run --example filter_builder <path-to-sqllog>`
 
 use dm_database_parser_sqllog::{FilterBuilder, LogParserBuilder};
-use std::env;
+mod common;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+use dm_database_parser_sqllog::ParseError;
+use std::env;
+use std::io::{self, Write};
+
+fn main() -> std::process::ExitCode {
+    common::run(run)
+}
+
+fn run() -> Result<(), ParseError> {
     let path = env::args().nth(1).unwrap_or_else(|| {
         eprintln!("Usage: filter_builder <path-to-sqllog>");
         std::process::exit(1);
@@ -20,15 +28,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parser = LogParserBuilder::new(&path).build()?;
     let mut count = 0usize;
 
-    for result in parser.iter().unwrap().apply_filter(filter) {
-        let record = result?;
-        println!(
+    let mut output = io::stdout().lock();
+    for result in parser.iter()?.apply_filter_keep_errors(filter) {
+        let record = match result {
+            Err(ParseError::InvalidFormat { .. }) => continue,
+            other => other?,
+        };
+        writeln!(
+            output,
             "{} | ep={} | {}ms | {}",
             record.ts, record.ep, record.exectime, record.sql
-        );
+        )
+        .map_err(common::stdout_error)?;
         count += 1;
     }
 
-    println!("共匹配 {} 条记录", count);
+    writeln!(output, "共匹配 {} 条记录", count).map_err(common::stdout_error)?;
     Ok(())
 }

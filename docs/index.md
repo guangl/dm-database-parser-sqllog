@@ -7,6 +7,8 @@ lang: zh-CN
 
 `dm-database-parser-sqllog` 是一个 Rust 库，可以从达梦 SQL 日志逐条读取 SQL、执行耗时及会话信息。以下示例适用于预发布版 `3.0.0-dev.2`。
 
+遇到解析错误、记录缺失或示例程序异常退出时，请查阅[报错与处理指南](troubleshooting.md)。
+
 ## 安装并读取日志
 
 在 Rust 项目中运行：

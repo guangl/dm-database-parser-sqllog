@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::str;
 use std::sync::LazyLock;
 
-use crate::error::ParseError;
+use crate::error::{IoOperation, ParseError};
 use crate::record::{self, Sqllog};
 use ::encoding::all::GB18030;
 use ::encoding::{DecoderTrap, Encoding};
@@ -33,8 +33,8 @@ pub struct LogParser {
 impl LogParser {
     /// 打开文件并返回流式迭代器。
     pub fn iter(&self) -> Result<LogIterator, ParseError> {
-        let file = File::open(&self.path).map_err(|e| ParseError::IoError(e.to_string()))?;
-        Ok(LogIterator::new(file, self.encoding))
+        let file = File::open(&self.path).map_err(|e| IoOperation::Open.report(&self.path, e))?;
+        Ok(LogIterator::new(file, self.path.clone(), self.encoding))
     }
 }
 
