@@ -137,18 +137,18 @@ fn test_apply_filter_keep_errors_propagates_parse_errors() {
 
     let filter = FilterBuilder::new().build();
     let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let results: Vec<_> = parser.iter().unwrap().apply_filter_keep_errors(filter).collect();
+    let results: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .apply_filter_keep_errors(filter)
+        .collect();
 
-    // 1 个 Err + 1 个 Ok（通过 filter 的有效记录）
     assert_eq!(results.len(), 2);
-    let has_err = results.iter().any(|r| r.is_err());
-    let has_ok = results.iter().any(|r| r.is_ok());
-    assert!(has_err, "期望至少一个 Err");
-    assert!(has_ok, "期望至少一个 Ok");
-
-    // 验证 Err 的类型为 ParseError::InvalidFormat
-    let err_result = results.iter().find(|r| r.is_err()).unwrap();
-    assert!(matches!(err_result, Err(ParseError::InvalidFormat { .. })));
+    assert!(matches!(
+        results[0],
+        Err(ParseError::InvalidFormat { line_number: 1, .. })
+    ));
+    assert_eq!(results[1].as_ref().unwrap().sql, "SELECT 1");
 }
 
 /// Filter 满足 Send + Sync：跨线程传递验证（Phase 12 async 集成铺路）
@@ -225,24 +225,15 @@ fn test_apply_filter_keep_errors_with_condition() {
 
     let filter = FilterBuilder::new().ep_eq(2).build();
     let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let results: Vec<_> = parser.iter().unwrap().apply_filter_keep_errors(filter).collect();
+    let results: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .apply_filter_keep_errors(filter)
+        .collect();
 
-    // Err（1 条）+ Ok 满足条件（1 条 ep=2），ep=0 的 Ok 被 filter 丢弃
     assert_eq!(results.len(), 2);
-    let err_count = results.iter().filter(|r| r.is_err()).count();
-    let ok_count = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(err_count, 1);
-    assert_eq!(ok_count, 1);
-    assert_eq!(
-        results
-            .iter()
-            .find(|r| r.is_ok())
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .ep,
-        2
-    );
+    assert!(results[0].is_err());
+    assert_eq!(results[1].as_ref().unwrap().ep, 2);
 }
 
 /// Filter::matches 直接调用验证（单元行为）

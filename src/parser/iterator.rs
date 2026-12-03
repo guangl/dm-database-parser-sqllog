@@ -1,41 +1,22 @@
 use std::fs::File;
-use std::path::PathBuf;
 use std::io::{BufRead, BufReader};
+use std::mem;
+use std::path::{Path, PathBuf};
 
-use crate::error::{IoOperation, ParseError};
-use crate::filter::adapter;
-use crate::filter::builder::Filter;
-use crate::parser::encoding::FileEncodingHint;
-use crate::record::Sqllog;
+use super::{FileEncodingHint, decode::parse_record_with_hint};
+use crate::{IoOperation, ParseError, Sqllog};
 
-// ── 时间戳验证常量 ──────────────────────────────────────────────────────────────
-
-const LO_MASK: u64 = 0xFF0000FF0000FFFF;
-const LO_EXPECTED: u64 = 0x2D00002D00003032;
-const HI_MASK: u64 = 0x0000FF0000FF0000;
-const HI_EXPECTED: u64 = 0x00003A0000200000;
-
-/// 检查 bytes[0..23] 是否符合时间戳格式 "20YY-MM-DD HH:MM:SS.mmm"。
-#[inline(always)]
-fn is_timestamp_start(bytes: &[u8]) -> bool {
-    debug_assert!(bytes.len() >= 23);
-    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    (lo & LO_MASK == LO_EXPECTED)
-        && (hi & HI_MASK == HI_EXPECTED)
-        && bytes[16] == b':'
-        && bytes[19] == b'.'
-}
-
-#[inline(always)]
-fn trailing_newline_len(s: &[u8]) -> usize {
-    if s.ends_with(b"\r\n") {
-        2
-    } else if s.ends_with(b"\n") {
-        1
-    } else {
-        0
-    }
+/// 记录起始行按时间戳前缀及固定分隔符识别。
+#[inline]
+fn is_timestamp_start(line: &[u8]) -> bool {
+    line.len() >= 23
+        && line.starts_with(b"20")
+        && line[4] == b'-'
+        && line[7] == b'-'
+        && line[10] == b' '
+        && line[13] == b':'
+        && line[16] == b':'
+        && line[19] == b'.'
 }
 
 /// SQL 日志记录的流式迭代器。
@@ -47,7 +28,7 @@ pub struct LogIterator {
     encoding: FileEncodingHint,
     pending: Vec<u8>,
     pending_line_number: u64,
-    next_line_number: u64,
+    lines_read: u64,
     line_buf: Vec<u8>,
     done: bool,
 }
@@ -60,47 +41,34 @@ impl LogIterator {
             encoding,
             pending: Vec::new(),
             pending_line_number: 1,
-            next_line_number: 1,
+            lines_read: 0,
             line_buf: Vec::new(),
             done: false,
         }
     }
 
-    /// 返回一个跳过解析错误的迭代器。
-    pub fn skip_errors(self) -> impl Iterator<Item = Sqllog> {
-        self.filter_map(Result::ok)
+    pub(super) fn open(path: &Path, encoding: FileEncodingHint) -> Result<Self, ParseError> {
+        Ok(Self::new(
+            super::open_input(path)?,
+            path.to_owned(),
+            encoding,
+        ))
     }
 
-    /// 过滤出执行时间大于等于 `min_ms` 毫秒的记录。
-    pub fn filter_by_exec_time(
-        self,
-        min_ms: f32,
-    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        adapter::filter_by_exec_time(self, min_ms)
-    }
-
-    /// 过滤出 SQL 语句体包含指定 `pattern` 的记录。
-    pub fn filter_by_sql_contains(
-        self,
-        pattern: &str,
-    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        adapter::filter_by_sql_contains(self, pattern)
-    }
-
-    /// 应用 FilterBuilder 产出的组合过滤器，错误记录被丢弃。
-    pub fn apply_filter(
-        self,
-        filter: Filter,
-    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        adapter::apply_filter(self, filter)
-    }
-
-    /// 应用 FilterBuilder 产出的组合过滤器，错误记录透传。
-    pub fn apply_filter_keep_errors(
-        self,
-        filter: Filter,
-    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        adapter::apply_filter_keep_errors(self, filter)
+    fn parse_pending(&self) -> Option<Result<Sqllog, ParseError>> {
+        let record = self
+            .pending
+            .strip_suffix(b"\r\n")
+            .or_else(|| self.pending.strip_suffix(b"\n"))
+            .unwrap_or(&self.pending);
+        if record.is_empty() {
+            return None;
+        }
+        Some(parse_record_with_hint(
+            record,
+            self.encoding,
+            self.pending_line_number,
+        ))
     }
 }
 
@@ -108,74 +76,31 @@ impl Iterator for LogIterator {
     type Item = Result<Sqllog, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         loop {
-            if self.done {
-                return None;
-            }
-
             self.line_buf.clear();
-            let bytes_read = match self.reader.read_until(b'\n', &mut self.line_buf) {
-                Ok(n) => n,
-                Err(e) => {
+            match self.reader.read_until(b'\n', &mut self.line_buf) {
+                Ok(0) => {
                     self.done = true;
-                    return Some(Err(IoOperation::Read.report(&self.path, e)));
+                    return self.parse_pending();
                 }
-            };
-
-            if bytes_read == 0 {
-                self.done = true;
-                if self.pending.is_empty() {
-                    return None;
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(IoOperation::Read.report(&self.path, error)));
                 }
-                let trim = trailing_newline_len(&self.pending);
-                let end = self.pending.len() - trim;
-                if end == 0 {
-                    return None;
-                }
-                return Some(super::parse_record_with_hint(
-                    &self.pending[..end],
-                    self.encoding,
-                    self.pending_line_number,
-                ));
+                Ok(_) => self.lines_read += 1,
             }
 
-            let current_line = self.next_line_number;
-            self.next_line_number += 1;
-
-            let is_new_record =
-                self.line_buf.len() >= 23 && is_timestamp_start(&self.line_buf);
-
-            if is_new_record && !self.pending.is_empty() {
-                let trim = trailing_newline_len(&self.pending);
-                let end = self.pending.len() - trim;
-
-                if end == 0 {
-                    // blank line between records — skip silently
-                    self.pending.clear();
-                    self.pending_line_number = current_line;
-                    self.pending.extend_from_slice(&self.line_buf);
-                    continue;
+            if self.pending.is_empty() || is_timestamp_start(&self.line_buf) {
+                let previous = self.parse_pending();
+                mem::swap(&mut self.pending, &mut self.line_buf);
+                self.pending_line_number = self.lines_read;
+                if previous.is_some() {
+                    return previous;
                 }
-
-                let result = super::parse_record_with_hint(
-                    &self.pending[..end],
-                    self.encoding,
-                    self.pending_line_number,
-                );
-                self.pending.clear();
-                self.pending_line_number = current_line;
-                self.pending.extend_from_slice(&self.line_buf);
-                return Some(result);
-            }
-
-            if is_new_record {
-                self.pending_line_number = current_line;
-                self.pending.extend_from_slice(&self.line_buf);
-            } else if !self.pending.is_empty() {
-                self.pending.extend_from_slice(&self.line_buf);
             } else {
-                // non-record line before any record start: buffer as a (likely invalid) record
-                self.pending_line_number = current_line;
                 self.pending.extend_from_slice(&self.line_buf);
             }
         }

@@ -1,112 +1,86 @@
-use criterion::{Criterion, criterion_group, criterion_main};
-use dm_database_parser_sqllog::LogParserBuilder;
-use std::io::Write;
-use std::path::PathBuf;
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use dm_database_parser_sqllog::{ParseError, records};
+use std::hint::black_box;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
-fn generate_synthetic_log(target_bytes: usize) -> NamedTempFile {
-    let mut tmp = NamedTempFile::new().expect("tmpfile");
-    let record = b"2025-08-12 10:57:09.548 (EP[0] sess:0x178ebca0 thrd:757455 user:BENCHMARK trxid:0 stmt:0x285eb060 appname:bench) [SEL] SELECT id, name, value FROM benchmark_table WHERE id = 12345 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 289655178.\n";
-    let mut written = 0;
-    while written < target_bytes {
-        tmp.write_all(record).expect("write");
-        written += record.len();
-    }
-    tmp.flush().expect("flush");
-    tmp
+const TARGET_BYTES: u64 = 5 * 1024 * 1024;
+const SINGLE_LINE: &[u8] = b"2025-08-12 10:57:09.548 (EP[0] sess:0x178ebca0 thrd:757455 user:BENCHMARK trxid:0 stmt:0x285eb060 appname:bench) [SEL] SELECT id, name, value FROM benchmark_table WHERE id = 12345 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 289655178.\n";
+const MULTI_LINE: &[u8] = b"2025-08-12 10:57:09.548 (EP[0] sess:0x178ebca0 thrd:757455 user:BENCHMARK trxid:0 stmt:0x285eb060 appname:bench) [SEL] SELECT\n    t1.id,\n    t2.name\nFROM benchmark_table t1\nJOIN other_table t2 ON t1.id = t2.id\nWHERE t1.id = 12345 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 289655178.\n";
+
+struct Fixture {
+    file: NamedTempFile,
+    bytes: u64,
+    records: u64,
 }
 
-fn generate_synthetic_log_multiline(target_bytes: usize) -> NamedTempFile {
-    let mut tmp = NamedTempFile::new().expect("tmpfile");
-    let single_line_record = b"2025-08-12 10:57:09.548 (EP[0] sess:0x178ebca0 thrd:757455 user:BENCHMARK trxid:0 stmt:0x285eb060 appname:bench) [SEL] SELECT id, name, value FROM benchmark_table WHERE id = 12345 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 289655178.\n";
-    let multi_line_record = b"2025-08-12 10:57:09.548 (EP[0] sess:0x178ebca0 thrd:757455 user:BENCHMARK trxid:0 stmt:0x285eb060 appname:bench) [SEL] SELECT\n    t1.id,\n    t2.name\nFROM benchmark_table t1\nJOIN other_table t2 ON t1.id = t2.id\nWHERE t1.id = 12345 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 289655178.\n";
-    let mut written = 0;
-    let mut record_index: usize = 0;
-    while written < target_bytes {
-        let record = if record_index.is_multiple_of(5) {
-            multi_line_record.as_ref()
-        } else {
-            single_line_record.as_ref()
-        };
-        tmp.write_all(record).expect("write");
-        written += record.len();
-        record_index += 1;
+fn fixture(pattern: &[&[u8]]) -> Fixture {
+    let file = NamedTempFile::new().expect("create benchmark log");
+    let mut writer = BufWriter::new(file.as_file());
+    let mut bytes = 0;
+    let mut records = 0;
+    for record in pattern.iter().cycle() {
+        writer.write_all(record).expect("write benchmark record");
+        bytes += record.len() as u64;
+        records += 1;
+        if bytes >= TARGET_BYTES {
+            break;
+        }
     }
-    tmp.flush().expect("flush");
-    tmp
+    writer.flush().expect("flush benchmark log");
+    drop(writer);
+    Fixture {
+        file,
+        bytes,
+        records,
+    }
+}
+
+fn count_records(path: &Path) -> Result<u64, ParseError> {
+    records(path)?.try_fold(0, |count, record| {
+        black_box(record?);
+        Ok(count + 1)
+    })
 }
 
 fn benchmark_parser(c: &mut Criterion) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let real_path = root.join("sqllogs").join("dmsql_DSC0_20250812_092516.log");
-
     let mut group = c.benchmark_group("parser_group");
     group.sample_size(30);
     group.measurement_time(Duration::from_secs(60));
     group.warm_up_time(Duration::from_secs(5));
 
+    let real_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("sqllogs/dmsql_DSC0_20250812_092516.log");
     if real_path.exists() {
         group.bench_function("parse_sqllog_file_full", |b| {
-            b.iter(|| {
-                let parser = LogParserBuilder::new(&real_path).build().unwrap();
-                let count = parser.iter().unwrap().count();
-                criterion::black_box(count);
-            })
+            b.iter(|| black_box(count_records(&real_path).expect("parse real log")))
         });
-    } else {
-        eprintln!("Note: real log file not found, using synthetic 5 MB data");
     }
 
-    let tmp = generate_synthetic_log(5 * 1024 * 1024);
-    let tmp_path = tmp.path().to_path_buf();
-    group.throughput(criterion::Throughput::Bytes(5 * 1024 * 1024));
-    group.bench_function("parse_sqllog_file_5mb", |b| {
-        b.iter(|| {
-            let parser = LogParserBuilder::new(&tmp_path).build().unwrap();
-            let count = parser.iter().unwrap().count();
-            criterion::black_box(count);
-        })
-    });
-
-    let record_count_single = {
-        let parser = LogParserBuilder::new(&tmp_path).build().unwrap();
-        parser.iter().unwrap().filter_map(|r| r.ok()).count() as u64
-    };
-    group.throughput(criterion::Throughput::Elements(record_count_single));
-    group.bench_function("parse_sqllog_file_5mb_rps", |b| {
-        b.iter(|| {
-            let parser = LogParserBuilder::new(&tmp_path).build().unwrap();
-            criterion::black_box(parser.iter().unwrap().count())
-        })
-    });
-
-    let tmp_multiline = generate_synthetic_log_multiline(5 * 1024 * 1024);
-    let tmp_multiline_path = tmp_multiline.path().to_path_buf();
-
-    group.throughput(criterion::Throughput::Bytes(5 * 1024 * 1024));
-    group.bench_function("parse_sqllog_multiline_5mb", |b| {
-        b.iter(|| {
-            let parser = LogParserBuilder::new(&tmp_multiline_path).build().unwrap();
-            criterion::black_box(parser.iter().unwrap().count())
-        })
-    });
-
-    let record_count_multi = {
-        let parser = LogParserBuilder::new(&tmp_multiline_path).build().unwrap();
-        parser.iter().unwrap().filter_map(|r| r.ok()).count() as u64
-    };
-    group.throughput(criterion::Throughput::Elements(record_count_multi));
-    group.bench_function("parse_sqllog_multiline_5mb_rps", |b| {
-        b.iter(|| {
-            let parser = LogParserBuilder::new(&tmp_multiline_path).build().unwrap();
-            criterion::black_box(parser.iter().unwrap().count())
-        })
-    });
+    for (name, data) in [
+        ("parse_sqllog_file_5mb", fixture(&[SINGLE_LINE])),
+        (
+            "parse_sqllog_multiline_5mb",
+            fixture(&[
+                MULTI_LINE,
+                SINGLE_LINE,
+                SINGLE_LINE,
+                SINGLE_LINE,
+                SINGLE_LINE,
+            ]),
+        ),
+    ] {
+        let parse = || count_records(data.file.path()).expect("parse benchmark log");
+        assert_eq!(parse(), data.records);
+        group.throughput(Throughput::Bytes(data.bytes));
+        group.bench_function(name, |b| b.iter(|| black_box(parse())));
+        group.throughput(Throughput::Elements(data.records));
+        group.bench_function(format!("{name}_rps"), |b| b.iter(|| black_box(parse())));
+    }
 
     group.finish();
-    drop(tmp);
-    drop(tmp_multiline);
 }
 
 criterion_group!(benches, benchmark_parser);
