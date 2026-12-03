@@ -45,26 +45,44 @@ impl FileEncodingHint {
         const HEAD_SIZE: usize = 64 * 1024;
         const TAIL_SIZE: u64 = 4 * 1024;
 
-        let mut sample = Vec::with_capacity(HEAD_SIZE);
+        let mut sample = Vec::with_capacity(HEAD_SIZE + TAIL_SIZE as usize);
         file.take(HEAD_SIZE as u64)
             .read_to_end(&mut sample)
             .map_err(|error| IoOperation::Read.report(path, error))?;
         let head_len = sample.len() as u64;
-        let mut is_utf8 = str::from_utf8(&sample).is_ok();
 
         let file_len = file
             .seek(SeekFrom::End(0))
             .map_err(|error| IoOperation::Seek.report(path, error))?;
+        let tail_start = file_len.saturating_sub(TAIL_SIZE).max(head_len);
         if file_len > head_len {
-            let tail_start = file_len.saturating_sub(TAIL_SIZE).max(head_len);
             file.seek(SeekFrom::Start(tail_start))
                 .map_err(|error| IoOperation::Seek.report(path, error))?;
-            sample.clear();
             file.take(file_len - tail_start)
                 .read_to_end(&mut sample)
                 .map_err(|error| IoOperation::Read.report(path, error))?;
-            is_utf8 &= str::from_utf8(&sample).is_ok();
         }
-        Ok(if is_utf8 { Self::Utf8 } else { Self::Gb18030 })
+        // 相邻样本按整段验证。中间确实有缺口时，两端可能各只采到一个 UTF-8 字符的一部分。
+        let gap = tail_start > head_len;
+        let (head, tail) = sample.split_at(if gap { head_len as usize } else { sample.len() });
+        let head = match str::from_utf8(head) {
+            Ok(_) => head,
+            Err(error) if gap && error.error_len().is_none() => &head[..error.valid_up_to()],
+            Err(_) => return Ok(Self::Gb18030),
+        };
+        let cut = tail
+            .iter()
+            .take(3)
+            .take_while(|&&b| (0x80..=0xbf).contains(&b))
+            .count();
+        let tail = &tail[cut..];
+        Ok(if str::from_utf8(tail).is_err() {
+            Self::Gb18030
+        } else if head.is_ascii() && tail.is_ascii() {
+            // ASCII 同时兼容两种编码。留到字段包含非 ASCII 时再判断。
+            Self::Auto
+        } else {
+            Self::Utf8
+        })
     }
 }

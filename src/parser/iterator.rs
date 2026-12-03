@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use memchr::memchr;
 
-use super::{FileEncodingHint, decode::parse_record_with_hint};
+use super::{
+    FileEncodingHint,
+    decode::{LARGE_RECORD_BYTES, parse_record_with_hint},
+};
 use crate::{IoOperation, ParseError, Sqllog};
 
 /// 记录起始行按时间戳前缀及固定分隔符识别。
@@ -56,7 +59,7 @@ impl RecordBuffer {
                 self.bytes.extend_from_slice(chunk);
             } else {
                 self.oversized = true;
-                self.bytes.clear();
+                self.clear_bytes();
             }
         }
         self.at_line_start = chunk.ends_with(b"\n");
@@ -65,28 +68,39 @@ impl RecordBuffer {
     }
 
     fn finish(&mut self) -> Option<Result<Sqllog, ParseError>> {
-        let record = self
+        let record_len = self
             .bytes
             .strip_suffix(b"\r\n")
             .or_else(|| self.bytes.strip_suffix(b"\n"))
-            .unwrap_or(&self.bytes);
-        let result = if self.oversized || record.len() > self.max_bytes {
+            .unwrap_or(&self.bytes)
+            .len();
+        self.bytes.truncate(record_len);
+        let result = if self.oversized || record_len > self.max_bytes {
             Some(Err(ParseError::RecordTooLarge {
                 line_number: self.start_line,
                 max_bytes: self.max_bytes,
             }))
-        } else if record.is_empty() {
+        } else if record_len == 0 {
             None
         } else {
             Some(parse_record_with_hint(
-                record,
+                &mut self.bytes,
                 self.encoding,
                 self.start_line,
             ))
         };
-        self.bytes.clear();
+        self.clear_bytes();
         self.oversized = false;
         result
+    }
+
+    fn clear_bytes(&mut self) {
+        // 释放超限、转码或大元数据留下的缓冲区，供后面的短记录重新按需分配。
+        if self.bytes.len() >= LARGE_RECORD_BYTES {
+            self.bytes = Vec::new();
+        } else {
+            self.bytes.clear();
+        }
     }
 }
 

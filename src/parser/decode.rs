@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::mem;
 use std::sync::LazyLock;
 
 use atoi::atoi;
@@ -7,6 +8,9 @@ use memchr::{memchr, memrchr};
 
 use super::{FileEncodingHint, indicators};
 use crate::{ParseError, Sqllog};
+
+// 小记录反复使用迭代器的缓冲区；大 SQL 可将同一块内存交给调用方。
+pub(super) const LARGE_RECORD_BYTES: usize = 1024 * 1024;
 
 static META_END: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b") "));
 
@@ -49,7 +53,7 @@ fn invalid_format(line: &[u8], line_number: u64) -> ParseError {
 }
 
 pub(super) fn parse_record_with_hint(
-    bytes: &[u8],
+    bytes: &mut Vec<u8>,
     encoding: FileEncodingHint,
     line_number: u64,
 ) -> Result<Sqllog, ParseError> {
@@ -59,6 +63,8 @@ pub(super) fn parse_record_with_hint(
         .and_then(|bytes| encoding.decode(bytes))
         .map(Cow::into_owned);
     let (body, metrics) = indicators::split(content);
+    // content 是原始记录的后缀，指标位于 body 之后。ORA 前缀只会改变正文起点。
+    let sql_end = bytes.len() - content.len() + body.len();
     let body = if tag.as_deref() == Some("ORA") {
         body.strip_prefix(b": ").unwrap_or(body)
     } else {
@@ -68,7 +74,6 @@ pub(super) fn parse_record_with_hint(
     let mut record = Sqllog {
         ts: header.timestamp.to_owned(),
         tag,
-        sql: encoding.decode_lossy(body).into_owned(),
         exectime: metrics.exectime,
         source_exectime: metrics.source_exectime,
         rowcount: metrics.rowcount,
@@ -76,6 +81,19 @@ pub(super) fn parse_record_with_hint(
         ..Sqllog::default()
     };
     read_metadata(&encoding.decode_lossy(header.metadata), &mut record);
+    let body_len = body.len();
+    record.sql = if body_len >= LARGE_RECORD_BYTES
+        && body_len >= bytes.len() - body_len
+        && (encoding != FileEncodingHint::Gb18030 || body.is_ascii())
+    {
+        let mut owned = mem::take(bytes);
+        owned.copy_within(sql_end - body_len..sql_end, 0);
+        owned.truncate(body_len);
+        String::from_utf8(owned)
+            .unwrap_or_else(|error| encoding.decode_lossy(error.as_bytes()).into_owned())
+    } else {
+        encoding.decode_lossy(body).into_owned()
+    };
     Ok(record)
 }
 

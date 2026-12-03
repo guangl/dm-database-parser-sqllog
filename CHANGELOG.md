@@ -6,7 +6,8 @@ All notable changes to this project will be documented in this file.
 
 - 新增 `LogParserBuilder::records()` 和同步、异步构建器的 `max_record_bytes`。超过上限的记录返回 `ParseError::RecordTooLarge` 并保留起始行号。穷举匹配 `ParseError` 的调用方需处理新增变体。
 - `AsyncLogParser::stream(capacity)` 支持有界队列、按序逐条接收结果及错误。批量调用仍可使用 `parse()`。
-- 记录按输入缓冲区分块组装，末尾的执行指标在一次反向扫描中定位。
+- 记录按输入缓冲区分块组装，末尾的执行指标在一次反向扫描中定位。大段有效 UTF-8 SQL 可复用原始分配，避免解析期间同时保存两份完整正文。
+- 修复大日志的编码采样边界切断中文 UTF-8 字符时可能产生的乱码。首尾样本全为 ASCII 时，按完整字段判断编码。
 
 ## [3.0.0-dev.2] - 2026-12-02
 

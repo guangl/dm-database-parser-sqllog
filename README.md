@@ -96,6 +96,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，扣除末尾的 LF 或 CRLF。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
 
+如果需要完整读取一条正文为 100 MiB 的 SQL，可直接使用 `records(path)?`，也可为整条记录留足空间，例如 `.max_record_bytes(128 * 1024 * 1024)`。返回值 `Sqllog::sql` 持有完整的 UTF-8 字符串。大段有效 UTF-8 正文可复用输入缓冲区；GB18030 中文转为 UTF-8 时可能变长，转码期间还需保存原始字节。逐条处理并释放结果，可以避免多条大 SQL 同时驻留。
+
 启用 `async` 后，下面的函数每次只消费一条记录。队列最多存放 8 个待接收结果，队列满时解析线程会等待。单条记录上限、队列容量和调用方保留的结果数量共同影响进程内存。
 
 ```rust,no_run

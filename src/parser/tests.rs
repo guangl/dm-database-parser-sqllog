@@ -2,7 +2,7 @@ use super::{FileEncodingHint, LogParserBuilder, decode::parse_record_with_hint};
 use crate::{ParseError, Sqllog};
 
 fn parse_record(bytes: &[u8]) -> Result<Sqllog, ParseError> {
-    parse_record_with_hint(bytes, FileEncodingHint::Auto, 0)
+    parse_record_with_hint(&mut bytes.to_vec(), FileEncodingHint::Auto, 0)
 }
 
 #[cfg(not(miri))]
@@ -42,6 +42,16 @@ fn test_builder_file_not_found() {
 fn record_bytes(body: &str, tail: &str) -> Vec<u8> {
     let header = "2025-11-17 16:09:41.123 (EP[1] sess:123 thrd:456 user:alice trxid:789 stmt:0x1 appname:bench) ";
     format!("{header}{body}{tail}").into_bytes()
+}
+
+#[test]
+fn large_utf8_sql_takes_ownership_of_the_input_allocation() {
+    let mut bytes = record_bytes(&"x".repeat(super::decode::LARGE_RECORD_BYTES), "");
+    let allocation = bytes.as_ptr();
+    let log = parse_record_with_hint(&mut bytes, FileEncodingHint::Utf8, 1).unwrap();
+    assert_eq!(log.sql.as_ptr(), allocation);
+    assert_eq!(log.sql.len(), super::decode::LARGE_RECORD_BYTES);
+    assert_eq!(bytes.capacity(), 0);
 }
 
 #[test]
@@ -537,7 +547,7 @@ fn undecodable_tag_is_consumed_and_text_uses_replacement_characters() {
         FileEncodingHint::Auto,
         FileEncodingHint::Gb18030,
     ] {
-        let rec = parse_record_with_hint(raw, hint, 1).unwrap();
+        let rec = parse_record_with_hint(&mut raw.to_vec(), hint, 1).unwrap();
         assert_eq!(rec.tag, None);
         assert_eq!(rec.username, "\u{fffd}");
         assert_eq!(rec.sql, "SELECT '\u{fffd}'");
