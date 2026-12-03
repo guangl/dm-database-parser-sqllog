@@ -63,3 +63,100 @@ fn reusable_parser_opens_the_current_file_for_each_iteration() {
         "SELECT 2"
     );
 }
+
+#[cfg(not(miri))]
+const HEADER: &str = "2025-11-17 16:09:41.123 (EP[0]) ";
+
+#[test]
+#[cfg(not(miri))]
+fn byte_limit_counts_embedded_newlines_and_multibyte_sql() {
+    use dm_database_parser_sqllog::ParseError;
+
+    for ending in ["\n", "\r\n", ""] {
+        let mut file = NamedTempFile::new().unwrap();
+        let sql = "SELECT\r\n  '达梦'";
+        let record = format!("{HEADER}{sql}");
+        write!(file, "{record}{ending}").unwrap();
+
+        let iter = |limit| {
+            LogParserBuilder::new(file.path())
+                .max_record_bytes(limit)
+                .records()
+                .unwrap()
+        };
+        assert_eq!(
+            iter(record.len()).collect::<Result<Vec<_>, _>>().unwrap()[0].sql,
+            sql
+        );
+        for limit in [0, record.len() - 1] {
+            assert_eq!(
+                iter(limit).collect::<Vec<_>>(),
+                [Err(ParseError::RecordTooLarge {
+                    line_number: 1,
+                    max_bytes: limit,
+                })]
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn recovers_after_oversized_lines_and_split_timestamp_prefixes() {
+    use dm_database_parser_sqllog::ParseError;
+
+    // 让第三条记录的时间戳在 64 KiB 读取边界的每个可能位置断开。
+    for prefix_len in 0..=23 {
+        let mut file = NamedTempFile::new().unwrap();
+        let start = format!("{HEADER}first\n{HEADER}SELECT\r\n");
+        let padding = 2 * 65536 - prefix_len - start.len() - 1;
+        write!(
+            file,
+            "{start}{}\n{HEADER}after\n{HEADER}{}",
+            "x".repeat(padding),
+            "y".repeat(200000)
+        )
+        .unwrap();
+        let limit = HEADER.len() + 5;
+        let parser = LogParserBuilder::new(file.path())
+            .max_record_bytes(limit)
+            .build()
+            .unwrap();
+        let mut logs = parser.iter().unwrap();
+        assert_eq!(logs.next().unwrap().unwrap().sql, "first");
+        assert_eq!(
+            logs.next().unwrap().unwrap_err(),
+            ParseError::RecordTooLarge {
+                line_number: 2,
+                max_bytes: limit
+            }
+        );
+        assert_eq!(logs.next().unwrap().unwrap().sql, "after");
+        assert_eq!(
+            logs.next().unwrap().unwrap_err(),
+            ParseError::RecordTooLarge {
+                line_number: 5,
+                max_bytes: limit
+            }
+        );
+        assert!(logs.next().is_none());
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn unlimited_scan_keeps_long_sql_across_buffer_boundaries() {
+    let mut file = NamedTempFile::new().unwrap();
+    // 续行的开头、内部及末尾均可能横跨一个 I/O 缓冲区。
+    let body = format!(
+        "{}\r\n x\n{}{}\nend",
+        "a".repeat(65532 - HEADER.len()),
+        "b".repeat(65536),
+        HEADER
+    );
+    write!(file, "{HEADER}{body}\n{HEADER}second").unwrap();
+    let mut logs = records(file.path()).unwrap();
+    assert_eq!(logs.next().unwrap().unwrap().sql, body);
+    assert_eq!(logs.next().unwrap().unwrap().sql, "second");
+    assert!(logs.next().is_none());
+}

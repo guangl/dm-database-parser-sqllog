@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::mem;
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::PathBuf;
+
+use memchr::memchr;
 
 use super::{FileEncodingHint, decode::parse_record_with_hint};
 use crate::{IoOperation, ParseError, Sqllog};
@@ -9,7 +10,7 @@ use crate::{IoOperation, ParseError, Sqllog};
 /// 记录起始行按时间戳前缀及固定分隔符识别。
 #[inline]
 fn is_timestamp_start(line: &[u8]) -> bool {
-    line.len() >= 23
+    line.len() >= TIMESTAMP_LEN
         && line.starts_with(b"20")
         && line[4] == b'-'
         && line[7] == b'-'
@@ -20,55 +21,127 @@ fn is_timestamp_start(line: &[u8]) -> bool {
 }
 
 /// SQL 日志记录的流式迭代器。
-///
-/// 内部使用 `BufReader` 逐行读取，内存峰值约等于单条最大记录的大小。
 pub struct LogIterator {
     reader: BufReader<File>,
     path: PathBuf,
-    encoding: FileEncodingHint,
-    pending: Vec<u8>,
-    pending_line_number: u64,
-    lines_read: u64,
-    line_buf: Vec<u8>,
+    record: RecordBuffer,
+    // 当时间戳横跨两个 I/O 缓冲区时，暂存用于识别行首的前 23 字节。
+    prefix: Vec<u8>,
     done: bool,
 }
 
+struct RecordBuffer {
+    encoding: FileEncodingHint,
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    oversized: bool,
+    start_line: u64,
+    current_line: u64,
+    at_line_start: bool,
+}
+
+impl RecordBuffer {
+    // chunk 从物理行开头或上个分块末尾开始，最多包含一个末尾换行。
+    fn push(&mut self, chunk: &[u8]) -> Option<Result<Sqllog, ParseError>> {
+        let mut previous = None;
+        if self.at_line_start && is_timestamp_start(chunk) {
+            previous = self.finish();
+            self.start_line = self.current_line;
+        }
+
+        if !self.oversized {
+            // 末尾可能是 CRLF。等到确定记录结束时再扣除分隔符。
+            let remaining = self.max_bytes.saturating_add(2) - self.bytes.len();
+            if chunk.len() <= remaining {
+                self.bytes.extend_from_slice(chunk);
+            } else {
+                self.oversized = true;
+                self.bytes.clear();
+            }
+        }
+        self.at_line_start = chunk.ends_with(b"\n");
+        self.current_line += u64::from(self.at_line_start);
+        previous
+    }
+
+    fn finish(&mut self) -> Option<Result<Sqllog, ParseError>> {
+        let record = self
+            .bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| self.bytes.strip_suffix(b"\n"))
+            .unwrap_or(&self.bytes);
+        let result = if self.oversized || record.len() > self.max_bytes {
+            Some(Err(ParseError::RecordTooLarge {
+                line_number: self.start_line,
+                max_bytes: self.max_bytes,
+            }))
+        } else if record.is_empty() {
+            None
+        } else {
+            Some(parse_record_with_hint(
+                record,
+                self.encoding,
+                self.start_line,
+            ))
+        };
+        self.bytes.clear();
+        self.oversized = false;
+        result
+    }
+}
+
+const TIMESTAMP_LEN: usize = 23;
+
 impl LogIterator {
-    pub(super) fn new(file: File, path: PathBuf, encoding: FileEncodingHint) -> Self {
+    pub(super) fn new(
+        file: File,
+        path: PathBuf,
+        encoding: FileEncodingHint,
+        max_bytes: usize,
+    ) -> Self {
         Self {
-            reader: BufReader::new(file),
+            reader: BufReader::with_capacity(64 * 1024, file),
             path,
-            encoding,
-            pending: Vec::new(),
-            pending_line_number: 1,
-            lines_read: 0,
-            line_buf: Vec::new(),
+            record: RecordBuffer {
+                encoding,
+                bytes: Vec::new(),
+                max_bytes,
+                oversized: false,
+                start_line: 1,
+                current_line: 1,
+                at_line_start: true,
+            },
+            prefix: Vec::new(),
             done: false,
         }
     }
 
-    pub(super) fn open(path: &Path, encoding: FileEncodingHint) -> Result<Self, ParseError> {
-        Ok(Self::new(
-            super::open_input(path)?,
-            path.to_owned(),
-            encoding,
-        ))
-    }
+    fn read_record(&mut self) -> io::Result<Option<Result<Sqllog, ParseError>>> {
+        loop {
+            let buf = self.reader.fill_buf()?;
+            if buf.is_empty() {
+                self.done = true;
+                return Ok(self.record.finish());
+            }
 
-    fn parse_pending(&self) -> Option<Result<Sqllog, ParseError>> {
-        let record = self
-            .pending
-            .strip_suffix(b"\r\n")
-            .or_else(|| self.pending.strip_suffix(b"\n"))
-            .unwrap_or(&self.pending);
-        if record.is_empty() {
-            return None;
+            let end = memchr(b'\n', buf);
+            let previous =
+                if self.record.at_line_start && buf.len() < TIMESTAMP_LEN && end.is_none() {
+                    self.prefix.clear();
+                    (&mut self.reader)
+                        .take(TIMESTAMP_LEN as u64)
+                        .read_until(b'\n', &mut self.prefix)?;
+                    self.record.push(&self.prefix)
+                } else {
+                    let len = end.map_or(buf.len(), |i| i + 1);
+                    let previous = self.record.push(&buf[..len]);
+                    self.reader.consume(len);
+                    previous
+                };
+            if previous.is_some() {
+                return Ok(previous);
+            }
         }
-        Some(parse_record_with_hint(
-            record,
-            self.encoding,
-            self.pending_line_number,
-        ))
     }
 }
 
@@ -76,34 +149,17 @@ impl Iterator for LogIterator {
     type Item = Result<Sqllog, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        loop {
-            self.line_buf.clear();
-            match self.reader.read_until(b'\n', &mut self.line_buf) {
-                Ok(0) => {
-                    self.done = true;
-                    return self.parse_pending();
-                }
+        while !self.done {
+            match self.read_record() {
+                Ok(result) => return result,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     self.done = true;
                     return Some(Err(IoOperation::Read.report(&self.path, error)));
                 }
-                Ok(_) => self.lines_read += 1,
-            }
-
-            if self.pending.is_empty() || is_timestamp_start(&self.line_buf) {
-                let previous = self.parse_pending();
-                mem::swap(&mut self.pending, &mut self.line_buf);
-                self.pending_line_number = self.lines_read;
-                if previous.is_some() {
-                    return previous;
-                }
-            } else {
-                self.pending.extend_from_slice(&self.line_buf);
             }
         }
+        None
     }
 }
 

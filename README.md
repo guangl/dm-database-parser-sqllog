@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sql_contains("SELECT")
         .build();
 
-    for record in records("sqllog.txt")?.apply_filter(filter) {
+    for record in records("sqllog.txt")?.apply_filter_keep_errors(filter) {
         let sqllog = record?;
         println!("{}ms - {}", sqllog.exectime, sqllog.sql);
     }
@@ -91,6 +91,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### 批量导出
 
 从本仓库根目录运行 `cargo run --example batch_export -- sqllog.txt > records.csv` 可逐条导出 CSV。`exec_time` 和 `exec_time_unit` 分别保存耗时数值和日志单位。例如，`800(us)` 写作 `800,us`，`1.5(ms)` 写作 `1.5,ms`。耗时缺失或无法识别时，两列留空。
+
+## 大日志排查（当前仓库源码）
+
+同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，扣除末尾的 LF 或 CRLF。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
+
+启用 `async` 后，下面的函数每次只消费一条记录。队列最多存放 8 个待接收结果，队列满时解析线程会等待。单条记录上限、队列容量和调用方保留的结果数量共同影响进程内存。
+
+```rust,no_run
+use dm_database_parser_sqllog::{AsyncError, AsyncLogParser, ParseError};
+use std::num::NonZeroUsize;
+
+async fn inspect(path: &str) -> Result<(), AsyncError> {
+    let mut logs = AsyncLogParser::new(path)
+        .max_record_bytes(1024 * 1024)
+        .stream(NonZeroUsize::new(8).unwrap());
+    while let Some(item) = logs.recv().await {
+        match item {
+            Ok(log) => println!("{} | {}", log.ts, log.sql),
+            Err(AsyncError::Parse(ParseError::RecordTooLarge { line_number, .. })) => {
+                eprintln!("第 {line_number} 行的记录超过 1 MiB，已跳过");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+```
 
 ## 主要特点
 

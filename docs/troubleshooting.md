@@ -11,10 +11,11 @@
 | `ParseError::IoError(String)` | `IO error: [SQLLOG-IO-xxx] <描述> target=<目标>；<系统消息>；<处理提示>`。打开文件、探测编码时读取或定位文件、迭代中读取下一行都可能失败。 | 记录传给解析器的路径及系统消息。提示文件不存在时，核对当前工作目录、文件名和日志轮转后的实际路径；权限不足时，用运行程序的账号检查文件读取权限和父目录访问权限；定位文件失败时，将输入完整复制到可读取的普通文件再解析。 |
 | `ParseError::FileNotFound { path }` | `file not found or inaccessible: <path>`。枚举中定义了此项，当前文件打开路径实际返回上面的 `IoError`。 | 调用方处理缺失文件时要覆盖 `IoError`。若上层直接报告此项，用消息中的路径核对文件位置及权限。 |
 | `ParseError::InvalidFormat { line_number, raw }` | `invalid format at line <N> \| raw: <首行>`。记录首行不足 23 字节、前 23 字节无法按 UTF-8 解码，或时间戳后的元数据缺少左括号或右括号。 | 按下节查看原文件第 N 行，对照同版本达梦产生的完整记录。检查文件是否从 SQL 中途截取、是否混入其他日志、元数据是否被截断。重新提取时保留整条多行 SQL。 |
-| `AsyncError::Parse(ParseError)` | `parse error: <底层错误>`。异步接口遇到首个解析或读取错误便返回，已收集的记录不会交给调用方。设置 `with_filter` 也会报告错误。 | 展开内部 `ParseError` 按上面三项处理。若需保留其余可读记录，使用同步迭代器逐条处理。 |
+| `ParseError::RecordTooLarge { line_number, max_bytes }` | `record at line <N> exceeds the limit of <B> bytes`。原始记录超过配置的字节上限。 | 从第 N 行核查原文。继续迭代可读取后续记录；要解析该条记录，可提高 `max_record_bytes` 后重新打开。 |
+| `AsyncError::Parse(ParseError)` | `parse error: <底层错误>`。批量 `parse()` 遇到首个错误即结束。逐条 `stream()` 透传错误，过滤器也保留错误。 | 展开内部 `ParseError`。要保留其余可读记录，可遍历同步迭代器，或在异步接收端的 `recv().await` 循环中处理格式或超限错误并继续读取。 |
 | `AsyncError::Panic(String)` | `blocking task panicked: <任务消息>`。等待 Tokio 阻塞任务时收到 `JoinError`。 | 阅读完整任务消息。若提示 panic，在同一输入上设置 `RUST_BACKTRACE=1` 重跑并定位栈帧；若提示任务取消，检查调用方是否提前关闭运行时。 |
 
-**判断 I/O 失败的位置。** `records(path)?` 包含编码探测和打开迭代器两个步骤。手动调用 builder 时，默认的 `build()?` 会打开文件并抽样，`iter()?` 会再次打开文件；显式设置 `encoding_hint(...)` 会跳过构建时探测。两次打开之间若发生轮转，即使构建成功，创建迭代器仍可能失败。迭代中发生 I/O 错误后，同一个迭代器会结束。恢复可读性后从稳定副本重读，已导出的部分需要避免重复导入。
+**判断 I/O 失败的位置。** `records(path)?` 和 `LogParserBuilder::records()?` 都在同一个文件句柄上完成探测和读取。手动调用 builder 时，默认的 `build()?` 会打开文件并抽样，`iter()?` 会再次打开文件；显式设置 `encoding_hint(...)` 会跳过构建时探测。两次打开之间若发生轮转，即使构建成功，创建迭代器仍可能失败。迭代中发生 I/O 错误后，同一个迭代器会结束。恢复可读性后从稳定副本重读，已导出的部分需要避免重复导入。
 
 ## 磁盘、文件和网络存储错误速查
 

@@ -11,7 +11,7 @@ use thiserror::Error;
 /// 解析错误类型
 ///
 /// 包含了 SQL 日志解析过程中可能遇到的所有错误情况。
-/// 所有错误都包含原始输入数据以便于调试。
+/// 记录错误提供起始行号，I/O 错误提供操作诊断。
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ParseError {
     /// 通用的格式错误
@@ -21,6 +21,15 @@ pub enum ParseError {
         raw: String,
         /// 文件行号
         line_number: u64,
+    },
+
+    /// 单条原始记录超过调用方指定的字节上限。
+    #[error("record at line {line_number} exceeds the limit of {max_bytes} bytes")]
+    RecordTooLarge {
+        /// 记录起始行号（从 1 起算）
+        line_number: u64,
+        /// 配置的单条记录字节上限
+        max_bytes: usize,
     },
 
     /// 文件未找到或无法访问

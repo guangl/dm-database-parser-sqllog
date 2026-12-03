@@ -8,6 +8,7 @@ use crate::error::{IoOperation, ParseError};
 pub struct LogParserBuilder {
     path: PathBuf,
     encoding_hint: Option<FileEncodingHint>,
+    max_record_bytes: usize,
 }
 
 impl LogParserBuilder {
@@ -16,12 +17,20 @@ impl LogParserBuilder {
         Self {
             path: path.as_ref().to_path_buf(),
             encoding_hint: None,
+            max_record_bytes: usize::MAX,
         }
     }
 
     /// 指定编码策略并跳过文件采样。传入 [`FileEncodingHint::Auto`] 可逐字段判断编码。
     pub fn encoding_hint(mut self, hint: FileEncodingHint) -> Self {
         self.encoding_hint = Some(hint);
+        self
+    }
+
+    /// 限制单条原始记录的字节数，默认无限制。记录内的换行计入，末尾的 LF 或 CRLF 除外。
+    /// 超限时迭代器返回一次 [`ParseError::RecordTooLarge`]，随后可继续读取下一条记录。
+    pub fn max_record_bytes(mut self, bytes: usize) -> Self {
+        self.max_record_bytes = bytes;
         self
     }
 
@@ -36,11 +45,12 @@ impl LogParserBuilder {
         Ok(LogParser {
             path: self.path,
             encoding,
+            max_record_bytes: self.max_record_bytes,
         })
     }
 
     /// 一次性读取直接复用探测时打开的文件，各条记录来自同一文件句柄。
-    pub(crate) fn into_iter(self) -> Result<LogIterator, ParseError> {
+    pub fn records(self) -> Result<LogIterator, ParseError> {
         let mut file = open_input(&self.path)?;
         let encoding = match self.encoding_hint {
             Some(hint) => hint,
@@ -51,6 +61,11 @@ impl LogParserBuilder {
                 detected
             }
         };
-        Ok(LogIterator::new(file, self.path, encoding))
+        Ok(LogIterator::new(
+            file,
+            self.path,
+            encoding,
+            self.max_record_bytes,
+        ))
     }
 }

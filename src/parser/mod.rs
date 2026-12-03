@@ -26,11 +26,17 @@ fn open_input(path: &Path) -> Result<File, ParseError> {
 pub struct LogParser {
     path: PathBuf,
     encoding: FileEncodingHint,
+    max_record_bytes: usize,
 }
 
 impl LogParser {
     /// 打开文件并返回流式迭代器。
     pub fn iter(&self) -> Result<LogIterator, ParseError> {
-        LogIterator::open(&self.path, self.encoding)
+        Ok(LogIterator::new(
+            open_input(&self.path)?,
+            self.path.clone(),
+            self.encoding,
+            self.max_record_bytes,
+        ))
     }
 }

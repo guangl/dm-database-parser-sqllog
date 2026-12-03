@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 未发布
+
+- 新增 `LogParserBuilder::records()` 和同步、异步构建器的 `max_record_bytes`。超过上限的记录返回 `ParseError::RecordTooLarge` 并保留起始行号。穷举匹配 `ParseError` 的调用方需处理新增变体。
+- `AsyncLogParser::stream(capacity)` 支持有界队列、按序逐条接收结果及错误。批量调用仍可使用 `parse()`。
+- 记录按输入缓冲区分块组装，末尾的执行指标在一次反向扫描中定位。
+
 ## [3.0.0-dev.2] - 2026-12-02
 
 - 新增 `records(path)?` 快捷入口，使用默认编码探测并逐条返回记录。

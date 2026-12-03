@@ -93,12 +93,12 @@ pub use record::{DurationValue, ExecutionTime, Sqllog};
 #[cfg(feature = "async")]
 pub mod async_api;
 #[cfg(feature = "async")]
-pub use async_api::{AsyncError, AsyncLogParser};
+pub use async_api::{AsyncError, AsyncLogParser, AsyncLogStream};
 
 /// 打开 SQL 日志文件，自动探测编码并按顺序返回记录。
 ///
 /// 文件打开或编码探测时的 I/O 错误由本函数返回。读取和解析记录时的错误由迭代器返回。
 /// 需要指定编码时可使用 [`LogParserBuilder`]。
 pub fn records(path: impl AsRef<std::path::Path>) -> Result<LogIterator, ParseError> {
-    LogParserBuilder::new(path).into_iter()
+    LogParserBuilder::new(path).records()
 }

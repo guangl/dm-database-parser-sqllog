@@ -5,7 +5,7 @@ lang: zh-CN
 
 # 达梦 SQL 日志解析库使用指南
 
-`dm-database-parser-sqllog` 是一个 Rust 库，可以从达梦 SQL 日志逐条读取 SQL、执行耗时及会话信息。以下示例适用于预发布版 `3.0.0-dev.2`。
+`dm-database-parser-sqllog` 是一个 Rust 库，可以从达梦 SQL 日志逐条读取 SQL、执行耗时及会话信息。基础示例适用于预发布版 `3.0.0-dev.2`。标注“当前源码”的功能可在本地检出中使用。
 
 遇到解析错误、记录缺失或示例程序异常退出时，请查阅[报错与处理指南](troubleshooting.md)。
 
@@ -69,6 +69,29 @@ fn main() -> Result<(), ParseError> {
     Ok(())
 }
 ```
+
+## 在上游应用中限制解析内存（当前源码）
+
+同步应用可在一次打开文件时同时指定编码和记录上限。下面的示例统计成功解析的记录数和超限记录数，其他错误交由调用方处理。
+
+```rust
+use dm_database_parser_sqllog::{LogParserBuilder, ParseError};
+
+fn count(path: &str) -> Result<(usize, usize), ParseError> {
+    let logs = LogParserBuilder::new(path).max_record_bytes(1024 * 1024).records()?;
+    let (mut parsed, mut oversized) = (0, 0);
+    for item in logs {
+        match item {
+            Ok(_) => parsed += 1,
+            Err(ParseError::RecordTooLarge { .. }) => oversized += 1,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((parsed, oversized))
+}
+```
+
+上限按原始字节数计算，包含记录头和内部换行，扣除最后的 LF 或 CRLF。省略 `max_record_bytes` 时接受任意长度的记录。异步应用可用 `AsyncLogParser::stream` 指定排队结果数，通过 `recv().await` 逐条处理。需要一次拿到所有匹配结果时，`parse().await` 会将这些记录收集到内存。
 
 ## 版本与接口
 

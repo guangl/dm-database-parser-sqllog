@@ -1,10 +1,7 @@
-use memchr::{memchr, memmem};
+use memchr::{memchr, memrchr_iter};
 
 use crate::{DurationValue, ExecutionTime};
 
-const EXECTIME: &[u8] = b"EXECTIME:";
-const ROWCOUNT: &[u8] = b"ROWCOUNT:";
-const EXEC_ID: &[u8] = b"EXEC_ID:";
 const TRAILER_WINDOW: usize = 256;
 
 #[derive(Default)]
@@ -17,8 +14,8 @@ pub(super) struct Indicators {
 
 /// 分离 SQL 和末尾指标。SQL 本身可以包含指标关键字，只有数值验证通过才截断。
 pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
-    if let Some(start) = trailer_start(content) {
-        let metrics = Indicators::parse(&content[start..]);
+    if let Some((start, fields)) = trailer_fields(content) {
+        let metrics = Indicators::parse(fields);
         if metrics.source_exectime.is_some()
             || metrics.exectime != 0.0
             || metrics.rowcount != 0
@@ -30,25 +27,39 @@ pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
     (content, Indicators::default())
 }
 
-fn trailer_start(content: &[u8]) -> Option<usize> {
+fn trailer_fields(content: &[u8]) -> Option<(usize, [Option<&[u8]>; 3])> {
     let last = content.iter().rev().find(|&&b| b != b'\n' && b != b'\r');
     if !matches!(last, Some(b'.' | b')')) {
         return None;
     }
     let window_start = content.len().saturating_sub(TRAILER_WINDOW);
     let window = &content[window_start..];
-    // 每个关键字各取最后一次出现的位置，再选择最靠前的那个。
-    [EXECTIME, ROWCOUNT, EXEC_ID]
-        .into_iter()
-        .filter_map(|key| memmem::rfind(window, key))
-        .min()
-        .map(|pos| window_start + pos)
+    let mut offsets = [None; 3];
+    let mut trailer = None;
+    for colon in memrchr_iter(b':', window) {
+        let key = &window[..colon];
+        let (slot, len) = match key.last() {
+            Some(b'E') if key.ends_with(b"EXECTIME") => (0, b"EXECTIME".len()),
+            Some(b'T') if key.ends_with(b"ROWCOUNT") => (1, b"ROWCOUNT".len()),
+            Some(b'D') if key.ends_with(b"EXEC_ID") => (2, b"EXEC_ID".len()),
+            _ => continue,
+        };
+        // 每遇到一种新指标，尾段起点才向前移动。保留此时段内各指标的首次数值。
+        let new_key = offsets[slot].replace(colon + 1).is_none();
+        if new_key {
+            trailer = Some((window_start + colon - len, offsets));
+            if offsets.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    trailer.map(|(start, offsets)| (start, offsets.map(|pos| pos.map(|pos| &window[pos..]))))
 }
 
 impl Indicators {
-    fn parse(trailer: &[u8]) -> Self {
+    fn parse([exectime, rowcount, exec_id]: [Option<&[u8]>; 3]) -> Self {
         let mut metrics = Self::default();
-        if let Some((text, unit)) = value(trailer, EXECTIME, b'(')
+        if let Some((text, unit)) = exectime.and_then(number_and_unit)
             && let Some(duration) = DurationValue::parse(text)
         {
             if unit.starts_with(b"(us)") {
@@ -61,25 +72,22 @@ impl Indicators {
                 }
             }
         }
-        metrics.rowcount = value(trailer, ROWCOUNT, b'(')
+        metrics.rowcount = rowcount
+            .and_then(number_and_unit)
             .and_then(|(text, _)| text.parse().ok())
             .unwrap_or_default();
-        metrics.exec_id = value(trailer, EXEC_ID, b'.')
-            .and_then(|(text, _)| text.parse().ok())
+        metrics.exec_id = exec_id
+            .and_then(|rest| {
+                let end = memchr(b'.', rest).unwrap_or(rest.len());
+                str::from_utf8(rest[..end].trim_ascii()).ok()?.parse().ok()
+            })
             .unwrap_or_default();
         metrics
     }
 }
 
-/// 截取某个指标第一次出现后的数值及单位或结束符。最后一个 EXEC_ID 也可能没有点号。
-fn value<'a>(trailer: &'a [u8], key: &[u8], terminator: u8) -> Option<(&'a str, &'a [u8])> {
-    let pos = memmem::find(trailer, key)? + key.len();
-    let rest = &trailer[pos..];
-    let end = match memchr(terminator, rest) {
-        Some(end) => end,
-        None if key == EXEC_ID => rest.len(),
-        None => return None,
-    };
+fn number_and_unit(rest: &[u8]) -> Option<(&str, &[u8])> {
+    let end = memchr(b'(', rest)?;
     let text = str::from_utf8(rest[..end].trim_ascii()).ok()?;
     Some((text, &rest[end..]))
 }

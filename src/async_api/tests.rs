@@ -106,4 +106,94 @@ mod parse {
             );
         }
     }
+
+    #[tokio::test]
+    async fn stream_preserves_order_and_errors_with_filter() {
+        let malformed = "2025-11-17 16:09:42.456 missing metadata";
+        let log = write_log(
+            [
+                record(150.0),
+                record(1.0),
+                malformed.to_owned(),
+                record(200.0),
+            ]
+            .join("\n")
+            .as_bytes(),
+        );
+        let filter = FilterBuilder::new().exec_time_gt(100.0).build();
+        let mut logs = AsyncLogParser::new(log.path())
+            .with_filter(filter)
+            .stream(NonZeroUsize::MIN);
+        assert_eq!(logs.recv().await.unwrap().unwrap().exectime, 150.0);
+        assert!(matches!(
+            logs.recv().await,
+            Some(Err(AsyncError::Parse(ParseError::InvalidFormat {
+                line_number: 5,
+                ..
+            })))
+        ));
+        assert_eq!(logs.recv().await.unwrap().unwrap().exectime, 200.0);
+        assert!(logs.recv().await.is_none());
+        assert!(logs.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_reports_open_error_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logs =
+            AsyncLogParser::new(dir.path().join("missing.log")).stream(NonZeroUsize::MIN);
+        assert!(matches!(
+            logs.recv().await,
+            Some(Err(AsyncError::Parse(ParseError::IoError(_))))
+        ));
+        assert!(logs.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_limit_applies_to_stream_and_batch() {
+        let prefix = "2025-11-17 16:09:41.123 (EP[0]) ";
+        let sql = format!("{prefix}{}\n{prefix}ok", "X".repeat(80));
+        let log = write_log(sql.as_bytes());
+        let parser = || AsyncLogParser::new(log.path()).max_record_bytes(64);
+        let mut logs = parser().stream(NonZeroUsize::MIN);
+        assert!(matches!(logs.recv().await, Some(Err(AsyncError::Parse(_)))));
+        assert_eq!(logs.recv().await.unwrap().unwrap().sql, "ok");
+        assert!(logs.recv().await.is_none());
+        assert!(matches!(parser().parse().await, Err(AsyncError::Parse(_))));
+    }
+
+    #[tokio::test]
+    async fn dropping_full_stream_releases_producer() {
+        let log = write_log(
+            [record(1.0), record(2.0), record(3.0)]
+                .join("\n")
+                .as_bytes(),
+        );
+        let mut logs = AsyncLogParser::new(log.path()).stream(NonZeroUsize::MIN);
+        assert_eq!(logs.recv().await.unwrap().unwrap().exectime, 1.0);
+        let worker = logs.worker.take().unwrap();
+        // 容量为一，剩余两条结果需要消费端腾出空间才能全部入队。
+        assert!(!worker.is_finished());
+        drop(logs);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_reports_worker_panic_after_queued_records() {
+        let (sender, receiver) = mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || {
+            sender.blocking_send(Ok(Sqllog::default())).unwrap();
+            panic!("test stream worker");
+        });
+        let mut logs = AsyncLogStream {
+            receiver,
+            worker: Some(worker),
+        };
+        assert!(matches!(logs.recv().await, Some(Ok(_))));
+        assert!(matches!(
+            logs.recv().await,
+            Some(Err(AsyncError::Panic(message))) if message.contains("test stream worker")
+        ));
+        assert!(logs.recv().await.is_none());
+    }
 }
