@@ -1,60 +1,47 @@
-use crate::error::ParseError;
-use crate::filter::builder::Filter;
-use crate::record::Sqllog;
+use crate::{Filter, LogIterator, ParseError, Sqllog};
 
-pub(crate) fn filter_by_exec_time<I>(
-    iter: I,
-    min_ms: f32,
-) -> impl Iterator<Item = Result<Sqllog, ParseError>>
-where
-    I: Iterator<Item = Result<Sqllog, ParseError>>,
-{
-    iter.filter(move |item| match item {
-        Ok(sqllog) => sqllog.exectime >= min_ms,
-        Err(_) => false,
-    })
-}
+impl LogIterator {
+    /// 返回一个跳过解析错误的迭代器。
+    pub fn skip_errors(self) -> impl Iterator<Item = Sqllog> {
+        self.filter_map(Result::ok)
+    }
 
-pub(crate) fn filter_by_sql_contains<'a, I>(
-    iter: I,
-    pattern: &str,
-) -> impl Iterator<Item = Result<Sqllog, ParseError>> + 'a
-where
-    I: Iterator<Item = Result<Sqllog, ParseError>> + 'a,
-{
-    let pattern = pattern.to_string();
-    iter.filter(move |item| match item {
-        Ok(sqllog) => sqllog.sql.contains(&pattern),
-        Err(_) => false,
-    })
-}
+    /// 保留执行时间大于等于 `min_ms` 毫秒的记录，跳过解析错误。
+    pub fn filter_by_exec_time(
+        self,
+        min_ms: f32,
+    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        self.matching_records(super::exec_time_at_least(min_ms))
+    }
 
-/// 使用 Filter 过滤迭代器：Ok 记录通过 Filter::matches 判定，Err 记录被丢弃。
-///
-/// 错误记录处理行为与 filter_by_exec_time / filter_by_sql_contains 一致。
-pub(crate) fn apply_filter<I>(
-    iter: I,
-    filter: Filter,
-) -> impl Iterator<Item = Result<Sqllog, ParseError>>
-where
-    I: Iterator<Item = Result<Sqllog, ParseError>>,
-{
-    iter.filter(move |item| match item {
-        Ok(sqllog) => filter.matches(sqllog),
-        Err(_) => false,
-    })
-}
+    /// 保留 SQL 语句体包含 `pattern` 的记录，跳过解析错误。
+    pub fn filter_by_sql_contains(
+        self,
+        pattern: &str,
+    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        self.matching_records(super::sql_contains(pattern.to_owned()))
+    }
 
-/// 与 apply_filter 相同，但保留错误记录（Err 透传，Ok 经过 Filter 判定）。
-pub(crate) fn apply_filter_keep_errors<I>(
-    iter: I,
-    filter: Filter,
-) -> impl Iterator<Item = Result<Sqllog, ParseError>>
-where
-    I: Iterator<Item = Result<Sqllog, ParseError>>,
-{
-    iter.filter(move |item| match item {
-        Ok(sqllog) => filter.matches(sqllog),
-        Err(_) => true,
-    })
+    /// 应用 FilterBuilder 产出的组合过滤器，错误记录被丢弃。
+    pub fn apply_filter(self, filter: Filter) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        self.matching_records(move |record| filter.matches(record))
+    }
+
+    /// 应用 FilterBuilder 产出的组合过滤器，错误记录透传。
+    pub fn apply_filter_keep_errors(
+        self,
+        filter: Filter,
+    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        self.filter(move |item| match item {
+            Ok(record) => filter.matches(record),
+            Err(_) => true,
+        })
+    }
+
+    fn matching_records(
+        self,
+        matches: impl Fn(&Sqllog) -> bool,
+    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        self.filter(move |item| item.as_ref().is_ok_and(&matches))
+    }
 }

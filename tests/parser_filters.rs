@@ -1,4 +1,4 @@
-use dm_database_parser_sqllog::{DurationValue, ExecutionTime, LogParserBuilder};
+use dm_database_parser_sqllog::{DurationValue, ExecutionTime, FilterBuilder, LogParserBuilder};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -15,14 +15,24 @@ fn mixed_exec_time_units_use_millisecond_thresholds() {
         .iter()
         .unwrap()
         .filter_by_exec_time(0.5)
-        .map(|result| {
-            let record = result.unwrap();
-            (record.exec_id, record.exectime, record.source_exectime)
-        })
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let filter = FilterBuilder::new().exec_time_gte(0.5).build();
+    let combined: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .apply_filter(filter)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(records, combined);
+
+    let times: Vec<_> = records
+        .iter()
+        .map(|r| (r.exec_id, r.exectime, r.source_exectime))
         .collect();
     let ms = ExecutionTime::Milliseconds(DurationValue::Fractional(0.5));
     let us = ExecutionTime::Microseconds(DurationValue::Integer(500));
-    assert_eq!(records, [(1, 0.5, Some(ms)), (2, 0.5, Some(us))]);
+    assert_eq!(times, [(1, 0.5, Some(ms)), (2, 0.5, Some(us))]);
 }
 
 #[test]
@@ -83,7 +93,11 @@ fn test_filter_by_sql_contains_matches() {
     write!(file, "{}{}{}", r1, r2, r3).unwrap();
 
     let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let results: Vec<_> = parser.iter().unwrap().filter_by_sql_contains("SELECT").collect();
+    let results: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .filter_by_sql_contains("SELECT")
+        .collect();
 
     assert_eq!(results.len(), 1);
     let record = results[0].as_ref().unwrap();
@@ -99,7 +113,11 @@ fn test_filter_by_sql_contains_empty_when_no_match() {
     write!(file, "{}{}", r1, r2).unwrap();
 
     let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let results: Vec<_> = parser.iter().unwrap().filter_by_sql_contains("SELECT").collect();
+    let results: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .filter_by_sql_contains("SELECT")
+        .collect();
 
     assert_eq!(results.len(), 0);
 }
@@ -113,7 +131,11 @@ fn test_filter_by_sql_contains_skips_parse_errors() {
     write!(file, "{}{}", r1, r2).unwrap();
 
     let parser = LogParserBuilder::new(file.path()).build().unwrap();
-    let results: Vec<_> = parser.iter().unwrap().filter_by_sql_contains("SELECT").collect();
+    let results: Vec<_> = parser
+        .iter()
+        .unwrap()
+        .filter_by_sql_contains("SELECT")
+        .collect();
 
     assert_eq!(results.len(), 1);
     let record = results[0].as_ref().unwrap();

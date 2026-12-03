@@ -1,11 +1,8 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
-use std::str;
 
+use super::{FileEncodingHint, LogIterator, LogParser, open_input};
 use crate::error::{IoOperation, ParseError};
-use crate::parser::LogParser;
-use crate::parser::encoding::FileEncodingHint;
 
 /// 配置并构建 [`LogParser`] 的构建器模式 API。
 pub struct LogParserBuilder {
@@ -22,7 +19,7 @@ impl LogParserBuilder {
         }
     }
 
-    /// 设置文件编码提示。
+    /// 指定编码策略并跳过文件采样。传入 [`FileEncodingHint::Auto`] 可逐字段判断编码。
     pub fn encoding_hint(mut self, hint: FileEncodingHint) -> Self {
         self.encoding_hint = Some(hint);
         self
@@ -30,46 +27,30 @@ impl LogParserBuilder {
 
     /// 构建并返回 [`LogParser`] 实例。
     ///
-    /// 仅读取文件头尾各最多 64 KB / 4 KB 用于编码探测，不加载整个文件。
+    /// 未指定编码时，分别从文件头尾读取最多 64 KiB 和 4 KiB 用于编码探测。
     pub fn build(self) -> Result<LogParser, ParseError> {
         let encoding = match self.encoding_hint {
             Some(hint) => hint,
-            None => detect_encoding(&self.path)?,
+            None => FileEncodingHint::detect(&mut open_input(&self.path)?, &self.path)?,
         };
-        Ok(LogParser { path: self.path, encoding })
+        Ok(LogParser {
+            path: self.path,
+            encoding,
+        })
     }
-}
 
-fn detect_encoding(path: &Path) -> Result<FileEncodingHint, ParseError> {
-    let mut file = File::open(path).map_err(|e| IoOperation::Open.report(path, e))?;
-
-    let mut head_buf = Vec::with_capacity(64 * 1024);
-    file.by_ref()
-        .take(64 * 1024)
-        .read_to_end(&mut head_buf)
-        .map_err(|e| IoOperation::Read.report(path, e))?;
-
-    let head_ok = str::from_utf8(&head_buf).is_ok();
-
-    let file_size = file
-        .seek(SeekFrom::End(0))
-        .map_err(|e| IoOperation::Seek.report(path, e))?;
-
-    let tail_ok = if file_size > head_buf.len() as u64 {
-        let tail_start = file_size.saturating_sub(4 * 1024).max(head_buf.len() as u64);
-        file.seek(SeekFrom::Start(tail_start))
-            .map_err(|e| IoOperation::Seek.report(path, e))?;
-        let mut tail_buf = Vec::with_capacity(4 * 1024);
-        file.read_to_end(&mut tail_buf)
-            .map_err(|e| IoOperation::Read.report(path, e))?;
-        str::from_utf8(&tail_buf).is_ok()
-    } else {
-        true
-    };
-
-    Ok(if head_ok && tail_ok {
-        FileEncodingHint::Utf8
-    } else {
-        FileEncodingHint::Gb18030
-    })
+    /// 一次性读取直接复用探测时打开的文件，各条记录来自同一文件句柄。
+    pub(crate) fn into_iter(self) -> Result<LogIterator, ParseError> {
+        let mut file = open_input(&self.path)?;
+        let encoding = match self.encoding_hint {
+            Some(hint) => hint,
+            None => {
+                let detected = FileEncodingHint::detect(&mut file, &self.path)?;
+                file.rewind()
+                    .map_err(|error| IoOperation::Seek.report(&self.path, error))?;
+                detected
+            }
+        };
+        Ok(LogIterator::new(file, self.path, encoding))
+    }
 }

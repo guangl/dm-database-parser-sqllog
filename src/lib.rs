@@ -80,10 +80,10 @@
 //! SELECT * FROM table EXECTIME: 10.5(ms) ROWCOUNT: 100(rows) EXEC_ID: 12345.
 //! ```
 
-pub(crate) mod error;
-pub(crate) mod filter;
-pub(crate) mod parser;
-pub(crate) mod record;
+mod error;
+mod filter;
+mod parser;
+mod record;
 
 pub use error::{IoOperation, ParseError};
 pub use filter::{Filter, FilterBuilder};
@@ -100,5 +100,5 @@ pub use async_api::{AsyncError, AsyncLogParser};
 /// 文件打开或编码探测时的 I/O 错误由本函数返回。读取和解析记录时的错误由迭代器返回。
 /// 需要指定编码时可使用 [`LogParserBuilder`]。
 pub fn records(path: impl AsRef<std::path::Path>) -> Result<LogIterator, ParseError> {
-    LogParserBuilder::new(path).build()?.iter()
+    LogParserBuilder::new(path).into_iter()
 }

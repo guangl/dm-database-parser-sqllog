@@ -1,4 +1,4 @@
-use dm_database_parser_sqllog::{LogParserBuilder, records};
+use dm_database_parser_sqllog::{FileEncodingHint, LogParserBuilder, records};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -36,4 +36,30 @@ fn iterator_multiline_detection() {
     let r = it.next().unwrap().unwrap();
     assert!(r.sql.contains("FROM dual"));
     assert_eq!(r.rowcount, 1);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn reusable_parser_opens_the_current_file_for_each_iteration() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("active.log");
+    let parser = LogParserBuilder::new(&path)
+        .encoding_hint(FileEncodingHint::Utf8)
+        .build()
+        .unwrap();
+    assert!(parser.iter().is_err());
+
+    let header = "2025-11-17 16:09:41.123 (EP[0])";
+    std::fs::write(&path, format!("{header} SELECT 1\n")).unwrap();
+    assert_eq!(
+        parser.iter().unwrap().next().unwrap().unwrap().sql,
+        "SELECT 1"
+    );
+
+    std::fs::rename(&path, directory.path().join("rotated.log")).unwrap();
+    std::fs::write(&path, format!("{header} SELECT 2\n")).unwrap();
+    assert_eq!(
+        parser.iter().unwrap().next().unwrap().unwrap().sql,
+        "SELECT 2"
+    );
 }
