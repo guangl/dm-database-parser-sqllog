@@ -10,7 +10,7 @@
 
 > **注意：** 本库与达梦数据库 sqllog 的输出格式绑定，**不同版本的达梦数据库可能产生格式不同的日志文件**，字段顺序、分隔符或新增字段均可能导致解析失败或字段错位。本仓库已停止维护，不再跟进格式变更或处理新的解析问题。
 
-[中文使用指南](https://guangl.github.io/dm-database-parser-sqllog/) · [版本变更](CHANGELOG.md)
+[中文使用指南](https://guangl.github.io/dm-database-parser-sqllog/) · [报错与处理指南](docs/troubleshooting.md) · [版本变更](CHANGELOG.md)
 
 ## 安装
 

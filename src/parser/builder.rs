@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str;
 
-use crate::error::ParseError;
+use crate::error::{IoOperation, ParseError};
 use crate::parser::LogParser;
 use crate::parser::encoding::FileEncodingHint;
 
@@ -41,27 +41,27 @@ impl LogParserBuilder {
 }
 
 fn detect_encoding(path: &Path) -> Result<FileEncodingHint, ParseError> {
-    let mut file = File::open(path).map_err(|e| ParseError::IoError(e.to_string()))?;
+    let mut file = File::open(path).map_err(|e| IoOperation::Open.report(path, e))?;
 
     let mut head_buf = Vec::with_capacity(64 * 1024);
     file.by_ref()
         .take(64 * 1024)
         .read_to_end(&mut head_buf)
-        .map_err(|e| ParseError::IoError(e.to_string()))?;
+        .map_err(|e| IoOperation::Read.report(path, e))?;
 
     let head_ok = str::from_utf8(&head_buf).is_ok();
 
     let file_size = file
         .seek(SeekFrom::End(0))
-        .map_err(|e| ParseError::IoError(e.to_string()))?;
+        .map_err(|e| IoOperation::Seek.report(path, e))?;
 
     let tail_ok = if file_size > head_buf.len() as u64 {
         let tail_start = file_size.saturating_sub(4 * 1024).max(head_buf.len() as u64);
         file.seek(SeekFrom::Start(tail_start))
-            .map_err(|e| ParseError::IoError(e.to_string()))?;
+            .map_err(|e| IoOperation::Seek.report(path, e))?;
         let mut tail_buf = Vec::with_capacity(4 * 1024);
         file.read_to_end(&mut tail_buf)
-            .map_err(|e| ParseError::IoError(e.to_string()))?;
+            .map_err(|e| IoOperation::Read.report(path, e))?;
         str::from_utf8(&tail_buf).is_ok()
     } else {
         true

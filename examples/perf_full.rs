@@ -1,5 +1,9 @@
 /// Benchmark comparing iter() performance on a synthetic 50MB log file.
-use dm_database_parser_sqllog::LogParserBuilder;
+mod common;
+
+use dm_database_parser_sqllog::{IoOperation, LogParserBuilder, ParseError};
+use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const TARGET_SIZE: usize = 50 * 1024 * 1024;
@@ -16,24 +20,26 @@ fn generate_log_data(target_bytes: usize) -> Vec<u8> {
     data
 }
 
-fn bench_iter(path: &str) -> Vec<Duration> {
+fn bench_iter(path: &Path) -> Result<Vec<Duration>, ParseError> {
     let mut durations = Vec::with_capacity(BENCH_ITERS);
     for _ in 0..BENCH_ITERS {
-        let parser = LogParserBuilder::new(path).build().expect("open file");
+        let parser = LogParserBuilder::new(path).build()?;
         let start = Instant::now();
-        let count: usize = parser.iter().unwrap().filter(|r| r.is_ok()).count();
+        let count: usize = parser
+            .iter()?
+            .try_fold(0, |count, record| record.map(|_| count + 1))?;
         let elapsed = start.elapsed();
         durations.push(elapsed);
         std::hint::black_box(count);
     }
-    durations
+    Ok(durations)
 }
 
 fn throughput_mb_s(bytes: usize, duration: Duration) -> f64 {
     bytes as f64 / 1024.0 / 1024.0 / duration.as_secs_f64()
 }
 
-fn report(label: &str, durations: &[Duration], file_bytes: usize) {
+fn report(label: &str, durations: &[Duration], file_bytes: usize) -> Result<(), ParseError> {
     let mut throughputs: Vec<f64> = durations
         .iter()
         .map(|d| throughput_mb_s(file_bytes, *d))
@@ -49,46 +55,57 @@ fn report(label: &str, durations: &[Duration], file_bytes: usize) {
         throughputs[throughputs.len() / 2]
     };
 
-    println!(
+    writeln!(io::stdout().lock(),
         "{label:<12} min={min:>8.1} MB/s  median={median:>8.1} MB/s  avg={avg:>8.1} MB/s  max={max:>8.1} MB/s"
-    );
+    ).map_err(common::stdout_error)
 }
 
-fn main() {
-    println!(
+fn main() -> std::process::ExitCode {
+    common::run(run)
+}
+
+fn run() -> Result<(), ParseError> {
+    writeln!(
+        io::stdout().lock(),
         "Generating ~{} MB synthetic log data…",
         TARGET_SIZE / 1024 / 1024
-    );
+    )
+    .map_err(common::stdout_error)?;
     let data = generate_log_data(TARGET_SIZE);
     let actual_bytes = data.len();
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "Generated {:.2} MB ({} records)",
         actual_bytes as f64 / 1024.0 / 1024.0,
         actual_bytes / RECORD_TEMPLATE.len()
-    );
+    )
+    .map_err(common::stdout_error)?;
 
-    let tmp = tempfile_path();
-    std::fs::write(&tmp, &data).expect("write temp file");
+    let mut tmp = tempfile::NamedTempFile::new()
+        .map_err(|e| IoOperation::Write.report(&std::env::temp_dir(), e))?;
+    tmp.write_all(&data)
+        .map_err(|e| IoOperation::Write.report(tmp.path(), e))?;
     drop(data);
 
-    println!("\nWarm-up ({WARMUP_ITERS} iterations)…");
+    writeln!(
+        io::stdout().lock(),
+        "\nWarm-up ({WARMUP_ITERS} iterations)…"
+    )
+    .map_err(common::stdout_error)?;
     for _ in 0..WARMUP_ITERS {
-        let parser = LogParserBuilder::new(&tmp).build().expect("open");
-        std::hint::black_box(parser.iter().unwrap().count());
+        let parser = LogParserBuilder::new(tmp.path()).build()?;
+        parser.iter()?.try_for_each(|record| record.map(|_| ()))?;
     }
 
-    println!("\nBenchmarking ({BENCH_ITERS} iterations)…\n");
+    writeln!(
+        io::stdout().lock(),
+        "\nBenchmarking ({BENCH_ITERS} iterations)…\n"
+    )
+    .map_err(common::stdout_error)?;
 
-    let iter_durations = bench_iter(&tmp);
+    let iter_durations = bench_iter(tmp.path())?;
 
-    println!("Results ({actual_bytes} bytes):");
-    report("iter()", &iter_durations, actual_bytes);
-
-    let _ = std::fs::remove_file(&tmp);
-}
-
-fn tempfile_path() -> String {
-    let mut path = std::env::temp_dir();
-    path.push(format!("perf_full_{}.log", std::process::id()));
-    path.to_string_lossy().into_owned()
+    writeln!(io::stdout().lock(), "Results ({actual_bytes} bytes):")
+        .map_err(common::stdout_error)?;
+    report("iter()", &iter_durations, actual_bytes)
 }

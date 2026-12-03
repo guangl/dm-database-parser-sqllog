@@ -37,6 +37,7 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
+log = "0.4"
 atoi = "2.0.0"
 memchr = "2.7.6"
 thiserror = "2.0.17"
@@ -44,6 +45,7 @@ encoding = "0.2"
 tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
+env_logger = { version = "0.11", default-features = false }
 criterion = { version = "0.5", features = ["html_reports", "plotters"] }
 tempfile = "3.8"
 # tokio in dev-deps is unconditional — dev-deps are not exposed to crate consumers.

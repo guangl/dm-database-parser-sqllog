@@ -85,7 +85,7 @@ pub(crate) mod filter;
 pub(crate) mod parser;
 pub(crate) mod record;
 
-pub use error::ParseError;
+pub use error::{IoOperation, ParseError};
 pub use filter::{Filter, FilterBuilder};
 pub use parser::{FileEncodingHint, LogIterator, LogParser, LogParserBuilder};
 pub use record::{DurationValue, ExecutionTime, Sqllog};
