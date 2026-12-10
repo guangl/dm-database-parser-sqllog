@@ -553,3 +553,38 @@ fn undecodable_tag_is_consumed_and_text_uses_replacement_characters() {
         assert_eq!(rec.sql, "SELECT '\u{fffd}'");
     }
 }
+
+#[test]
+fn regression_literal_metrics_before_end_of_sql() {
+    for literal in ["EXEC_ID: 7.", "ROWCOUNT: 4(rows)", "EXECTIME: 9(ms)"] {
+        let sql = format!("SELECT LENGTH('{literal}') ");
+        for tail in ["", "EXEC_ID: 8."] {
+            let rec = parse_record(&record_bytes(&sql, tail)).unwrap();
+            assert_eq!(rec.sql, sql);
+            assert_eq!(rec.exec_id, if tail.is_empty() { 0 } else { 8 });
+            assert_eq!((rec.rowcount, rec.source_exectime), (0, None));
+        }
+    }
+}
+
+#[test]
+fn regression_zero_valued_metrics() {
+    for tail in [
+        "EXEC_ID: 0.",
+        "ROWCOUNT: 0(rows)",
+        "ROWCOUNT: 0(rows) EXEC_ID: 0.",
+    ] {
+        let rec = parse_record(&record_bytes("SELECT 2 ", tail)).unwrap();
+        assert_eq!(rec.sql, "SELECT 2 ");
+        assert_eq!((rec.exec_id, rec.rowcount), (0, 0));
+    }
+}
+
+#[test]
+fn regression_empty_appname_preserves_next_field() {
+    let raw = b"2025-08-12 10:57:09.548 (EP[0] appname: user:alice ip:127.0.0.1) SELECT 3";
+    let rec = parse_record(raw).unwrap();
+    assert_eq!(rec.username, "alice");
+    assert_eq!(rec.appname, "");
+    assert_eq!(rec.client_ip, "127.0.0.1");
+}

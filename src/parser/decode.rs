@@ -14,34 +14,35 @@ pub(super) const LARGE_RECORD_BYTES: usize = 1024 * 1024;
 
 static META_END: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b") "));
 
-struct Header<'a> {
+pub(super) struct Header<'a> {
     timestamp: &'a str,
     metadata: &'a [u8],
-    content: &'a [u8],
+    pub(super) content: &'a [u8],
 }
 
 impl<'a> Header<'a> {
-    fn parse(bytes: &'a [u8], line_number: u64) -> Result<Self, ParseError> {
-        let line = &bytes[..memchr(b'\n', bytes).unwrap_or(bytes.len())];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let invalid = || invalid_format(line, line_number);
+    pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let line = first_line(bytes);
 
-        let timestamp =
-            str::from_utf8(line.get(..23).ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let open = 23 + memchr(b'(', &line[23..]).ok_or_else(invalid)?;
+        let timestamp = str::from_utf8(line.get(..23)?).ok()?;
+        let open = 23 + memchr(b'(', &line[23..])?;
         let metadata_start = open + 1;
         let metadata_and_body = &line[metadata_start..];
         let close = META_END
             .find(metadata_and_body)
-            .or_else(|| memrchr(b')', metadata_and_body))
-            .ok_or_else(invalid)?;
+            .or_else(|| memrchr(b')', metadata_and_body))?;
         let content = &bytes[metadata_start + close + 1..];
-        Ok(Self {
+        Some(Self {
             timestamp,
             metadata: &metadata_and_body[..close],
             content: content.strip_prefix(b" ").unwrap_or(content),
         })
     }
+}
+
+fn first_line(bytes: &[u8]) -> &[u8] {
+    let line = &bytes[..memchr(b'\n', bytes).unwrap_or(bytes.len())];
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 #[cold]
@@ -57,7 +58,8 @@ pub(super) fn parse_record_with_hint(
     encoding: FileEncodingHint,
     line_number: u64,
 ) -> Result<Sqllog, ParseError> {
-    let header = Header::parse(bytes, line_number)?;
+    let header =
+        Header::parse(bytes).ok_or_else(|| invalid_format(first_line(bytes), line_number))?;
     let (tag, content) = split_tag(header.content);
     let tag = tag
         .and_then(|bytes| encoding.decode(bytes))
@@ -131,8 +133,9 @@ fn read_metadata(metadata: &str, record: &mut Sqllog) {
             "stmt" => record.statement = value.to_owned(),
             "ip" => record.client_ip = value.to_owned(),
             "appname" if value.is_empty() => {
-                // 部分日志在 appname: 和应用名之间留空格，下一项也可能已是 IP。
-                if let Some(name) = fields.next_if(|s| !s.starts_with("ip:")) {
+                // 应用名可以与冒号分开，也可以留空并直接进入下一字段。
+                if let Some(name) = fields.next_if(|token| !starts_metadata_field(token.as_bytes()))
+                {
                     record.appname = name.to_owned();
                 }
             }
@@ -140,4 +143,18 @@ fn read_metadata(metadata: &str, record: &mut Sqllog) {
             _ => {}
         }
     }
+}
+
+pub(super) fn starts_metadata_field(bytes: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"EP[",
+        b"sess:",
+        b"thrd:",
+        b"user:",
+        b"trxid:",
+        b"stmt:",
+        b"ip:",
+        b"appname:",
+    ];
+    PREFIXES.iter().any(|prefix| bytes.starts_with(prefix))
 }

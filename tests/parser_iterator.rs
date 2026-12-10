@@ -105,8 +105,8 @@ fn byte_limit_counts_embedded_newlines_and_multibyte_sql() {
 fn recovers_after_oversized_lines_and_split_timestamp_prefixes() {
     use dm_database_parser_sqllog::ParseError;
 
-    // 让第三条记录的时间戳在 64 KiB 读取边界的每个可能位置断开。
-    for prefix_len in 0..=23 {
+    // 让第三条记录的时间戳和元数据前缀在 64 KiB 读取边界的每个可能位置断开。
+    for prefix_len in 0..=33 {
         let mut file = NamedTempFile::new().unwrap();
         let start = format!("{HEADER}first\n{HEADER}SELECT\r\n");
         let padding = 2 * 65536 - prefix_len - start.len() - 1;
@@ -159,4 +159,19 @@ fn unlimited_scan_keeps_long_sql_across_buffer_boundaries() {
     assert_eq!(logs.next().unwrap().unwrap().sql, body);
     assert_eq!(logs.next().unwrap().unwrap().sql, "second");
     assert!(logs.next().is_none());
+}
+
+#[test]
+#[cfg(not(miri))]
+fn regression_timestamp_inside_multiline_string() {
+    let mut file = NamedTempFile::new().unwrap();
+    let sql = "SELECT 'first\n2025-08-12 10:57:09.548 (continued)\n2025-08-12 10:57:09.548 last'";
+    write!(file, "{HEADER}{sql}\n{HEADER}SELECT 2").unwrap();
+    let rows = records(file.path())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].sql, sql);
+    assert_eq!(rows[1].sql, "SELECT 2");
 }

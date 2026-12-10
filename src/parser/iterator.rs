@@ -6,7 +6,7 @@ use memchr::memchr;
 
 use super::{
     FileEncodingHint,
-    decode::{LARGE_RECORD_BYTES, parse_record_with_hint},
+    decode::{Header, LARGE_RECORD_BYTES, parse_record_with_hint, starts_metadata_field},
 };
 use crate::{IoOperation, ParseError, Sqllog};
 
@@ -28,7 +28,7 @@ pub struct LogIterator {
     reader: BufReader<File>,
     path: PathBuf,
     record: RecordBuffer,
-    // 当时间戳横跨两个 I/O 缓冲区时，暂存用于识别行首的前 23 字节。
+    // 当时间戳横跨两个 I/O 缓冲区时，暂存时间戳及元数据起始标记。
     prefix: Vec<u8>,
     done: bool,
 }
@@ -41,13 +41,74 @@ struct RecordBuffer {
     start_line: u64,
     current_line: u64,
     at_line_start: bool,
+    sql_state: SqlState,
+    scanned: usize,
+}
+
+// 仅在时间戳后缺少常规元数据起始标记时，检查前文是否仍在跨行 SQL 中。
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SqlState {
+    #[default]
+    Text,
+    Quoted(u8),
+    BlockComment,
+}
+
+impl SqlState {
+    // 输入总是完整物理行，因此转义引号和注释标记不会被分块拆开。
+    fn scan(&mut self, bytes: &[u8]) {
+        let mut chars = bytes.iter().copied().peekable();
+        while let Some(ch) = chars.next() {
+            match (*self, ch) {
+                (Self::Text, b'\'' | b'"') => *self = Self::Quoted(ch),
+                (Self::Text, b'-') if chars.next_if_eq(&b'-').is_some() => {
+                    chars.by_ref().find(|&c| c == b'\n');
+                }
+                (Self::Text, b'/') if chars.next_if_eq(&b'*').is_some() => {
+                    *self = Self::BlockComment
+                }
+                (Self::BlockComment, b'*') if chars.next_if_eq(&b'/').is_some() => {
+                    *self = Self::Text
+                }
+                (Self::Quoted(quote), _) if ch == quote && chars.next_if_eq(&ch).is_none() => {
+                    *self = Self::Text
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl RecordBuffer {
+    fn inside_multiline_sql(&mut self) -> bool {
+        if self.oversized {
+            // 正文已丢弃，等到下一个具有元数据起始标记的记录再恢复。
+            return true;
+        }
+        let unscanned = if self.scanned == 0 {
+            let Some(header) = Header::parse(&self.bytes) else {
+                return false;
+            };
+            header.content
+        } else {
+            &self.bytes[self.scanned..]
+        };
+        self.sql_state.scan(unscanned);
+        self.scanned = self.bytes.len();
+        self.sql_state != SqlState::Text
+    }
+
     // chunk 从物理行开头或上个分块末尾开始，最多包含一个末尾换行。
     fn push(&mut self, chunk: &[u8]) -> Option<Result<Sqllog, ParseError>> {
         let mut previous = None;
-        if self.at_line_start && is_timestamp_start(chunk) {
+        if self.at_line_start
+            && is_timestamp_start(chunk)
+            && (chunk[TIMESTAMP_LEN..]
+                .trim_ascii_start()
+                .strip_prefix(b"(")
+                .is_some_and(|meta| meta.starts_with(b")") || starts_metadata_field(meta))
+                || !self.inside_multiline_sql())
+        {
             previous = self.finish();
             self.start_line = self.current_line;
         }
@@ -91,6 +152,8 @@ impl RecordBuffer {
         };
         self.clear_bytes();
         self.oversized = false;
+        self.scanned = 0;
+        self.sql_state = SqlState::Text;
         result
     }
 
@@ -105,6 +168,8 @@ impl RecordBuffer {
 }
 
 const TIMESTAMP_LEN: usize = 23;
+// 常规记录头中最长的首字段标记为 " (appname:"。
+const HEADER_PREFIX_LEN: usize = TIMESTAMP_LEN + b" (appname:".len();
 
 impl LogIterator {
     pub(super) fn new(
@@ -124,6 +189,8 @@ impl LogIterator {
                 start_line: 1,
                 current_line: 1,
                 at_line_start: true,
+                scanned: 0,
+                sql_state: SqlState::Text,
             },
             prefix: Vec::new(),
             done: false,
@@ -140,10 +207,10 @@ impl LogIterator {
 
             let end = memchr(b'\n', buf);
             let previous =
-                if self.record.at_line_start && buf.len() < TIMESTAMP_LEN && end.is_none() {
+                if self.record.at_line_start && buf.len() < HEADER_PREFIX_LEN && end.is_none() {
                     self.prefix.clear();
                     (&mut self.reader)
-                        .take(TIMESTAMP_LEN as u64)
+                        .take(HEADER_PREFIX_LEN as u64)
                         .read_until(b'\n', &mut self.prefix)?;
                     self.record.push(&self.prefix)
                 } else {
