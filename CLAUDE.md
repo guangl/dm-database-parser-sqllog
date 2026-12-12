@@ -32,8 +32,8 @@ The library reads DM SQL logs with a buffered file iterator. Each item is a full
 
 - `src/parser/builder.rs` and `encoding.rs` handle file setup and UTF-8/GB18030 decoding. With no hint, the builder samples up to 64 KiB at the head and 4 KiB at the tail. An explicit `FileEncodingHint::Auto` selects decoding per field.
 - `records(path)` and `LogParserBuilder::records()` sample and iterate the same open file. A reusable `LogParser` stores the path and encoding, and each `iter()` opens the current file at that path.
-- `src/parser/iterator.rs` groups buffered input into records, preserves embedded newlines and tracks starting line numbers. An optional raw record size limit discards oversized records until the next record boundary.
-- `src/parser/decode.rs` reads the header, tag and metadata. `indicators.rs` separates the SQL body from trailing execution metrics and preserves the logged duration and unit. Public record types live in `src/record.rs`.
+- `src/parser/framing.rs` reads buffered input, tracks starting line numbers and enforces the optional record size limit. `iterator.rs` maps each frame to a decoded record or error and stops on I/O failure.
+- `src/parser/header.rs` recognizes timestamps and reads metadata values. `decode.rs` extracts the tag and decodes the SQL body. `indicators.rs` separates the SQL body from trailing execution metrics and preserves the logged duration and unit. Public record types live in `src/record.rs`.
 - `src/filter/` implements predicates and iterator adapters. `apply_filter_keep_errors` passes through errors. The shortcut filters and `apply_filter` skip them.
 - `src/async_api/` runs the synchronous parser on a Tokio blocking thread. `parse()` collects results and `stream(capacity)` delivers them through a bounded channel. Parse and I/O errors propagate through `AsyncError`.
 
