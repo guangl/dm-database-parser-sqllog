@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## 未发布
 
+- 修复超限记录后元数据带前导空格时漏读下一条日志，以及多行字符串、块注释内的记录头导致 SQL 被拆分的问题。
+- 修正尾部指标的字段边界识别。超出 `u32` 范围的正整数行数取 `u32::MAX`，保留其他指标和 SQL 正文。
+
 - 新增 `LogParserBuilder::records()` 和同步、异步构建器的 `max_record_bytes`。超过上限的记录返回 `ParseError::RecordTooLarge` 并保留起始行号。穷举匹配 `ParseError` 的调用方需处理新增变体。
 - `AsyncLogParser::stream(capacity)` 支持有界队列、按序逐条接收结果及错误。批量调用仍可使用 `parse()`。
 - 记录按输入缓冲区分块组装，末尾的执行指标在一次反向扫描中定位。大段有效 UTF-8 SQL 可复用原始分配，避免解析期间同时保存两份完整正文。

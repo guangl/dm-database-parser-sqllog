@@ -145,7 +145,7 @@ fn read_metadata(metadata: &str, record: &mut Sqllog) {
     }
 }
 
-pub(super) fn starts_metadata_field(bytes: &[u8]) -> bool {
+fn starts_metadata_field(bytes: &[u8]) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"EP[",
         b"sess:",

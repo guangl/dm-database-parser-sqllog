@@ -2,11 +2,11 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 
-use memchr::memchr;
+use memchr::{memchr, memchr3};
 
 use super::{
     FileEncodingHint,
-    decode::{Header, LARGE_RECORD_BYTES, parse_record_with_hint, starts_metadata_field},
+    decode::{Header, LARGE_RECORD_BYTES, parse_record_with_hint},
 };
 use crate::{IoOperation, ParseError, Sqllog};
 
@@ -45,7 +45,7 @@ struct RecordBuffer {
     scanned: usize,
 }
 
-// 仅在时间戳后缺少常规元数据起始标记时，检查前文是否仍在跨行 SQL 中。
+// 遇到候选记录头时，增量检查前文是否仍在跨行 SQL 中。
 #[derive(Clone, Copy, Default, PartialEq)]
 enum SqlState {
     #[default]
@@ -57,6 +57,10 @@ enum SqlState {
 impl SqlState {
     // 输入总是完整物理行，因此转义引号和注释标记不会被分块拆开。
     fn scan(&mut self, bytes: &[u8]) {
+        // 没有引号或块注释起点时，行注释也不会改变下一行的状态。
+        if *self == Self::Text && memchr3(b'\'', b'"', b'/', bytes).is_none() {
+            return;
+        }
         let mut chars = bytes.iter().copied().peekable();
         while let Some(ch) = chars.next() {
             match (*self, ch) {
@@ -80,14 +84,20 @@ impl SqlState {
 }
 
 impl RecordBuffer {
-    fn inside_multiline_sql(&mut self) -> bool {
+    fn starts_record(&mut self, chunk: &[u8]) -> bool {
+        if !is_timestamp_start(chunk) {
+            return false;
+        }
         if self.oversized {
-            // 正文已丢弃，等到下一个具有元数据起始标记的记录再恢复。
-            return true;
+            // 正文已丢弃，只检查元数据左括号，不限定字段顺序或括号内空格。
+            let suffix =
+                chunk[TIMESTAMP_LEN..chunk.len().min(HEADER_PREFIX_LEN)].trim_ascii_start();
+            return suffix.starts_with(b"(")
+                || (suffix.is_empty() && chunk.len() >= HEADER_PREFIX_LEN);
         }
         let unscanned = if self.scanned == 0 {
             let Some(header) = Header::parse(&self.bytes) else {
-                return false;
+                return true;
             };
             header.content
         } else {
@@ -95,20 +105,14 @@ impl RecordBuffer {
         };
         self.sql_state.scan(unscanned);
         self.scanned = self.bytes.len();
-        self.sql_state != SqlState::Text
+        // 失败或截断的 SQL 可能缺少闭合引号。完整指标尾段仍可标识记录结束。
+        self.sql_state == SqlState::Text || super::indicators::split(unscanned).1.complete
     }
 
     // chunk 从物理行开头或上个分块末尾开始，最多包含一个末尾换行。
     fn push(&mut self, chunk: &[u8]) -> Option<Result<Sqllog, ParseError>> {
         let mut previous = None;
-        if self.at_line_start
-            && is_timestamp_start(chunk)
-            && (chunk[TIMESTAMP_LEN..]
-                .trim_ascii_start()
-                .strip_prefix(b"(")
-                .is_some_and(|meta| meta.starts_with(b")") || starts_metadata_field(meta))
-                || !self.inside_multiline_sql())
-        {
+        if self.at_line_start && self.starts_record(chunk) {
             previous = self.finish();
             self.start_line = self.current_line;
         }
@@ -168,8 +172,8 @@ impl RecordBuffer {
 }
 
 const TIMESTAMP_LEN: usize = 23;
-// 常规记录头中最长的首字段标记为 " (appname:"。
-const HEADER_PREFIX_LEN: usize = TIMESTAMP_LEN + b" (appname:".len();
+// 超限恢复时需要看到时间戳后的空格和左括号。
+const HEADER_PREFIX_LEN: usize = TIMESTAMP_LEN + b" (".len();
 
 impl LogIterator {
     pub(super) fn new(

@@ -149,7 +149,7 @@ pub struct Sqllog {
     pub sql: String,            // SQL 语句体
     pub exectime: f32,          // 执行时间 (ms)
     pub source_exectime: Option<ExecutionTime>, // 原始耗时，可用 into_parts() 取出数值和单位
-    pub rowcount: u32,          // 影响行数
+    pub rowcount: u32,          // 影响行数，超出 u32 范围的正整数取 u32::MAX
     pub exec_id: i64,           // 执行 ID
 }
 ```

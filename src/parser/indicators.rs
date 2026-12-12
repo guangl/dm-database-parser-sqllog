@@ -10,6 +10,7 @@ pub(super) struct Indicators {
     pub(super) source_exectime: Option<ExecutionTime>,
     pub(super) rowcount: u32,
     pub(super) exec_id: i64,
+    pub(super) complete: bool,
 }
 
 /// 从末尾逐项验证指标。每个值必须完整占据相邻指标之间的区间。
@@ -23,24 +24,36 @@ pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
     }
 
     let mut start = content.len();
+    let mut seen = [false; 3];
     for colon in memrchr_iter(b':', &window[..end]) {
-        let key = &window[..colon];
+        // 使用完整正文检查左边界，避免窗口恰好从标识符中间开始。
+        let key = &content[..window_start + colon];
+        let matches_key = |name: &[u8]| {
+            colon >= name.len()
+                && key
+                    .strip_suffix(name)
+                    .is_some_and(|prefix| prefix.last().is_none_or(u8::is_ascii_whitespace))
+        };
         let value = window[colon + 1..end].trim_ascii();
-        let key_len = if key.ends_with(b"EXEC_ID") {
+        let (slot, key_len) = if matches_key(b"EXEC_ID") {
             let number = value.strip_suffix(b".").unwrap_or(value).trim_ascii();
             let Some(id) = str::from_utf8(number).ok().and_then(|s| s.parse().ok()) else {
                 break;
             };
             metrics.exec_id = id;
-            b"EXEC_ID".len()
-        } else if key.ends_with(b"ROWCOUNT") {
+            (0, b"EXEC_ID".len())
+        } else if matches_key(b"ROWCOUNT") {
             let Some((number, b"rows")) = number_and_unit(value) else {
                 break;
             };
-            let Ok(count) = number.parse() else { break };
-            metrics.rowcount = count;
-            b"ROWCOUNT".len()
-        } else if key.ends_with(b"EXECTIME") {
+            let digits = number.strip_prefix('+').unwrap_or(number);
+            if digits.is_empty() || !digits.as_bytes().iter().all(u8::is_ascii_digit) {
+                break;
+            }
+            // 已验证为非空十进制数字，解析失败只可能是溢出。
+            metrics.rowcount = digits.parse().unwrap_or(u32::MAX);
+            (1, b"ROWCOUNT".len())
+        } else if matches_key(b"EXECTIME") {
             let Some((number, unit)) = number_and_unit(value) else {
                 break;
             };
@@ -56,12 +69,18 @@ pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
                 b"ms" => Some(ExecutionTime::Milliseconds(duration)),
                 _ => None,
             };
-            b"EXECTIME".len()
+            (2, b"EXECTIME".len())
         } else {
             break;
         };
         end = colon - key_len;
         start = window_start + end;
+        // 三个字段齐全后停止，避免把正文末尾的同名注释当成重复指标。
+        seen[slot] = true;
+        if seen == [true; 3] {
+            metrics.complete = true;
+            break;
+        }
     }
     (&content[..start], metrics)
 }

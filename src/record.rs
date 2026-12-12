@@ -104,7 +104,7 @@ pub struct Sqllog {
     /// 未统一单位的执行耗时。缺失、无效或未知单位时为 None。
     pub source_exectime: Option<ExecutionTime>,
 
-    /// 影响的行数，无指标时为 0
+    /// 影响的行数，无指标时为 0，超出 u32 范围的正整数取 u32::MAX。
     pub rowcount: u32,
 
     /// 执行 ID，无指标时为 0
