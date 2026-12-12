@@ -1,49 +1,18 @@
 use std::borrow::Cow;
 use std::mem;
-use std::sync::LazyLock;
 
 use atoi::atoi;
-use memchr::memmem::Finder;
-use memchr::{memchr, memrchr};
+use memchr::memchr;
 
-use super::{FileEncodingHint, indicators};
+use super::{
+    FileEncodingHint,
+    header::{Header, first_line, starts_metadata_field},
+    indicators,
+};
 use crate::{ParseError, Sqllog};
 
 // 小记录反复使用迭代器的缓冲区；大 SQL 可将同一块内存交给调用方。
 pub(super) const LARGE_RECORD_BYTES: usize = 1024 * 1024;
-
-static META_END: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b") "));
-
-pub(super) struct Header<'a> {
-    timestamp: &'a str,
-    metadata: &'a [u8],
-    pub(super) content: &'a [u8],
-}
-
-impl<'a> Header<'a> {
-    pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
-        let line = first_line(bytes);
-
-        let timestamp = str::from_utf8(line.get(..23)?).ok()?;
-        let open = 23 + memchr(b'(', &line[23..])?;
-        let metadata_start = open + 1;
-        let metadata_and_body = &line[metadata_start..];
-        let close = META_END
-            .find(metadata_and_body)
-            .or_else(|| memrchr(b')', metadata_and_body))?;
-        let content = &bytes[metadata_start + close + 1..];
-        Some(Self {
-            timestamp,
-            metadata: &metadata_and_body[..close],
-            content: content.strip_prefix(b" ").unwrap_or(content),
-        })
-    }
-}
-
-fn first_line(bytes: &[u8]) -> &[u8] {
-    let line = &bytes[..memchr(b'\n', bytes).unwrap_or(bytes.len())];
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
 
 #[cold]
 fn invalid_format(line: &[u8], line_number: u64) -> ParseError {
@@ -111,10 +80,7 @@ fn split_tag(content: &[u8]) -> (Option<&[u8]>, &[u8]) {
 }
 
 fn read_metadata(metadata: &str, record: &mut Sqllog) {
-    let mut fields = metadata
-        .split(' ')
-        .filter(|token| !token.is_empty())
-        .peekable();
+    let mut fields = metadata.split_ascii_whitespace().peekable();
     while let Some(field) = fields.next() {
         if let Some(ep) = field.strip_prefix("EP[").and_then(|s| s.strip_suffix(']')) {
             if let Some(value) = atoi::<u8>(ep.as_bytes()) {
@@ -132,29 +98,19 @@ fn read_metadata(metadata: &str, record: &mut Sqllog) {
             "trxid" => record.trxid = value.to_owned(),
             "stmt" => record.statement = value.to_owned(),
             "ip" => record.client_ip = value.to_owned(),
-            "appname" if value.is_empty() => {
-                // 应用名可以与冒号分开，也可以留空并直接进入下一字段。
-                if let Some(name) = fields.next_if(|token| !starts_metadata_field(token.as_bytes()))
+            "appname" => {
+                record.appname = value.to_owned();
+                // 应用名可能带空格，或为空且直接跟着下一字段。
+                while let Some(part) =
+                    fields.next_if(|token| !starts_metadata_field(token.as_bytes()))
                 {
-                    record.appname = name.to_owned();
+                    if !record.appname.is_empty() {
+                        record.appname.push(' ');
+                    }
+                    record.appname.push_str(part);
                 }
             }
-            "appname" => record.appname = value.to_owned(),
             _ => {}
         }
     }
-}
-
-fn starts_metadata_field(bytes: &[u8]) -> bool {
-    const PREFIXES: &[&[u8]] = &[
-        b"EP[",
-        b"sess:",
-        b"thrd:",
-        b"user:",
-        b"trxid:",
-        b"stmt:",
-        b"ip:",
-        b"appname:",
-    ];
-    PREFIXES.iter().any(|prefix| bytes.starts_with(prefix))
 }

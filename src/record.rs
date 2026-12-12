@@ -107,6 +107,6 @@ pub struct Sqllog {
     /// 影响的行数，无指标时为 0，超出 u32 范围的正整数取 u32::MAX。
     pub rowcount: u32,
 
-    /// 执行 ID，无指标时为 0
+    /// 执行 ID，缺失或十进制整数超出 i64 范围时为 0。
     pub exec_id: i64,
 }

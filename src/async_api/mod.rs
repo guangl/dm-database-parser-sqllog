@@ -35,11 +35,10 @@ pub struct AsyncLogParser {
 }
 
 impl AsyncLogParser {
-    /// 创建一个新的 `AsyncLogParser`，使用默认编码（自动探测）。
+    /// 创建一个新的 `AsyncLogParser`，与同步入口一样默认采样探测文件编码。
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
-            // 异步入口默认对每条记录的字段分别尝试 UTF-8 和 GB18030。
-            builder: LogParserBuilder::new(path).encoding_hint(FileEncodingHint::Auto),
+            builder: LogParserBuilder::new(path),
             filter: None,
         }
     }

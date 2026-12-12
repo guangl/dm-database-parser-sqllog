@@ -647,3 +647,73 @@ fn regression_metric_key_at_window_edge() {
         }
     }
 }
+
+#[test]
+fn repeated_leading_metric_keeps_first_value() {
+    for tail in [
+        "EXECTIME: 10(ms) EXECTIME: 20(ms) ROWCOUNT: 4(rows) EXEC_ID: 7.",
+        "ROWCOUNT: 4(rows) ROWCOUNT: 8(rows) EXECTIME: 10(ms) EXEC_ID: 7.",
+        "EXEC_ID: 7. EXEC_ID: 8. ROWCOUNT: 4(rows) EXECTIME: 10(ms)",
+    ] {
+        let rec = parse_record(&record_bytes("SELECT 1 ", tail)).unwrap();
+        assert_eq!(rec.sql, "SELECT 1 ");
+        assert_eq!((rec.exectime, rec.rowcount, rec.exec_id), (10., 4, 7));
+    }
+}
+
+#[test]
+fn comment_cannot_override_partial_trailer() {
+    for sql in [
+        "SELECT 1 -- EXEC_ID: 7.\n",
+        "SELECT 1 -- old EXEC_ID: 7.\r\n",
+        "SELECT 1 -- EXEC_ID: 7. ",
+    ] {
+        let rec = parse_record(&record_bytes(sql, "EXECTIME: 3(ms) EXEC_ID: 42.")).unwrap();
+        assert_eq!(rec.sql, sql);
+        assert_eq!((rec.exectime, rec.exec_id), (3., 42));
+    }
+}
+
+#[test]
+fn appname_parentheses_preserve_metadata_and_tag() {
+    for name in ["tool(x64)", "tool(a(b))", "tool (x64 build)"] {
+        let raw = format!(
+            "2025-11-17 16:09:41.123 (EP[0] user:alice appname:{name} ip:10.0.0.1) [SEL] SELECT COUNT(*) FROM T"
+        );
+        let rec = parse_record(raw.as_bytes()).unwrap();
+        assert_eq!(rec.appname, name);
+        assert_eq!(rec.client_ip, "10.0.0.1");
+        assert_eq!(rec.tag.as_deref(), Some("SEL"));
+        assert_eq!(rec.sql, "SELECT COUNT(*) FROM T");
+    }
+}
+
+#[test]
+fn exec_id_overflow_keeps_other_metrics() {
+    for (id, expected) in [
+        ("9223372036854775808", 0),
+        ("-9223372036854775809", 0),
+        ("9223372036854775807", i64::MAX),
+        ("-9223372036854775808", i64::MIN),
+    ] {
+        let tail = format!("EXECTIME: 2(ms) ROWCOUNT: 1(rows) EXEC_ID: {id}.");
+        let rec = parse_record(&record_bytes("SELECT 1 ", &tail)).unwrap();
+        assert_eq!(rec.sql, "SELECT 1 ");
+        assert_eq!((rec.exectime, rec.rowcount, rec.exec_id), (2., 1, expected));
+    }
+    let rec = parse_record(&record_bytes(
+        "SELECT 1 -- ",
+        "EXEC_ID: 9223372036854775808x.",
+    ))
+    .unwrap();
+    assert!(rec.sql.ends_with("9223372036854775808x."));
+}
+
+#[test]
+fn quoted_comment_marker_still_allows_repeated_metrics() {
+    for sql in ["SELECT '--' ", "SELECT 1 /* -- */ "] {
+        let rec = parse_record(&record_bytes(sql, "EXEC_ID: 7. EXEC_ID: 42.")).unwrap();
+        assert_eq!(rec.sql, sql);
+        assert_eq!(rec.exec_id, 7);
+    }
+}

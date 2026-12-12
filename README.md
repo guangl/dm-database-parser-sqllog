@@ -94,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 大日志排查（当前仓库源码）
 
-同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，扣除末尾的 LF 或 CRLF。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
+同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，文件开头的 UTF-8 BOM 和记录末尾的 LF 或 CRLF 不计入上限。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
 
 如果需要完整读取一条正文为 100 MiB 的 SQL，可直接使用 `records(path)?`，也可为整条记录留足空间，例如 `.max_record_bytes(128 * 1024 * 1024)`。返回值 `Sqllog::sql` 持有完整的 UTF-8 字符串。大段有效 UTF-8 正文可复用输入缓冲区；GB18030 中文转为 UTF-8 时可能变长，转码期间还需保存原始字节。逐条处理并释放结果，可以避免多条大 SQL 同时驻留。
 
@@ -120,6 +120,14 @@ async fn inspect(path: &str) -> Result<(), AsyncError> {
     Ok(())
 }
 ```
+
+### 记录边界和编码
+
+解析器校验 `20YY-MM-DD HH:MM:SS.mmm` 的日期和时间。遇到超限记录或未闭合的 SQL 引号、块注释时，解析器会检查候选行开头最多 512 字节，结合时间戳、元数据和 SQL 内容判断是否恢复读取。若多行 SQL 原样嵌入另一条完整日志，两种解释都可能成立，建议核对原始文件。
+
+同步和异步入口默认抽样检查文件头尾。样本显示存在混合编码时，解析器按记录判断 UTF-8 和 GB18030。部分字节序列在两种编码中都合法，已知文件编码时可以显式调用 `.encoding_hint(FileEncodingHint::Gb18030)` 或 `.encoding_hint(FileEncodingHint::Utf8)`。显式传入 `FileEncodingHint::Auto` 会跳过采样，逐字段优先尝试 UTF-8。
+
+同一尾段的重复指标取首次值。超出 `i64` 范围的整数执行 ID 与缺失值一样返回 `0`，其他有效指标继续解析。
 
 ## 主要特点
 
@@ -150,7 +158,7 @@ pub struct Sqllog {
     pub exectime: f32,          // 执行时间 (ms)
     pub source_exectime: Option<ExecutionTime>, // 原始耗时，可用 into_parts() 取出数值和单位
     pub rowcount: u32,          // 影响行数，超出 u32 范围的正整数取 u32::MAX
-    pub exec_id: i64,           // 执行 ID
+    pub exec_id: i64,           // 执行 ID，缺失或整数越界时为 0
 }
 ```
 

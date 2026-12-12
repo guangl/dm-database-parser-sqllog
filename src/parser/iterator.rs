@@ -2,26 +2,15 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 
-use memchr::{memchr, memchr3};
+use memchr::memchr;
 
 use super::{
-    FileEncodingHint,
-    decode::{Header, LARGE_RECORD_BYTES, parse_record_with_hint},
+    decode::{LARGE_RECORD_BYTES, parse_record_with_hint},
+    encoding::Decoding,
+    header::{Header, has_metadata_prefix, is_timestamp_start, timestamp_shape},
+    sql::SqlState,
 };
 use crate::{IoOperation, ParseError, Sqllog};
-
-/// 记录起始行按时间戳前缀及固定分隔符识别。
-#[inline]
-fn is_timestamp_start(line: &[u8]) -> bool {
-    line.len() >= TIMESTAMP_LEN
-        && line.starts_with(b"20")
-        && line[4] == b'-'
-        && line[7] == b'-'
-        && line[10] == b' '
-        && line[13] == b':'
-        && line[16] == b':'
-        && line[19] == b'.'
-}
 
 /// SQL 日志记录的流式迭代器。
 pub struct LogIterator {
@@ -34,7 +23,7 @@ pub struct LogIterator {
 }
 
 struct RecordBuffer {
-    encoding: FileEncodingHint,
+    encoding: Decoding,
     bytes: Vec<u8>,
     max_bytes: usize,
     oversized: bool,
@@ -45,55 +34,30 @@ struct RecordBuffer {
     scanned: usize,
 }
 
-// 遇到候选记录头时，增量检查前文是否仍在跨行 SQL 中。
-#[derive(Clone, Copy, Default, PartialEq)]
-enum SqlState {
-    #[default]
-    Text,
-    Quoted(u8),
-    BlockComment,
-}
-
-impl SqlState {
-    // 输入总是完整物理行，因此转义引号和注释标记不会被分块拆开。
-    fn scan(&mut self, bytes: &[u8]) {
-        // 没有引号或块注释起点时，行注释也不会改变下一行的状态。
-        if *self == Self::Text && memchr3(b'\'', b'"', b'/', bytes).is_none() {
-            return;
-        }
-        let mut chars = bytes.iter().copied().peekable();
-        while let Some(ch) = chars.next() {
-            match (*self, ch) {
-                (Self::Text, b'\'' | b'"') => *self = Self::Quoted(ch),
-                (Self::Text, b'-') if chars.next_if_eq(&b'-').is_some() => {
-                    chars.by_ref().find(|&c| c == b'\n');
-                }
-                (Self::Text, b'/') if chars.next_if_eq(&b'*').is_some() => {
-                    *self = Self::BlockComment
-                }
-                (Self::BlockComment, b'*') if chars.next_if_eq(&b'/').is_some() => {
-                    *self = Self::Text
-                }
-                (Self::Quoted(quote), _) if ch == quote && chars.next_if_eq(&ch).is_none() => {
-                    *self = Self::Text
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 impl RecordBuffer {
+    fn record_len(&self) -> usize {
+        self.bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| self.bytes.strip_suffix(b"\n"))
+            .unwrap_or(&self.bytes)
+            .len()
+    }
+
     fn starts_record(&mut self, chunk: &[u8]) -> bool {
-        if !is_timestamp_start(chunk) {
+        if !timestamp_shape(chunk) {
             return false;
         }
-        if self.oversized {
-            // 正文已丢弃，只检查元数据左括号，不限定字段顺序或括号内空格。
-            let suffix =
-                chunk[TIMESTAMP_LEN..chunk.len().min(HEADER_PREFIX_LEN)].trim_ascii_start();
-            return suffix.starts_with(b"(")
-                || (suffix.is_empty() && chunk.len() >= HEADER_PREFIX_LEN);
+        // 无论读缓冲区在哪里断开，始终用相同长度的候选行首做恢复判断。
+        let prefix = &chunk[..chunk.len().min(HEADER_PREFIX_LEN)];
+        let truncated = prefix.len() == HEADER_PREFIX_LEN && !prefix.ends_with(b"\n");
+        // 包含 LF 的缓冲区可能刚好比上限多两字节，尚未触发 push 中的丢弃。
+        if self.oversized || self.record_len() > self.max_bytes {
+            return has_metadata_prefix(prefix)
+                && (Header::parse(prefix).is_some() || (truncated && is_timestamp_start(prefix)));
+        }
+        let valid = is_timestamp_start(prefix);
+        if !valid && !has_metadata_prefix(prefix) {
+            return false;
         }
         let unscanned = if self.scanned == 0 {
             let Some(header) = Header::parse(&self.bytes) else {
@@ -105,12 +69,31 @@ impl RecordBuffer {
         };
         self.sql_state.scan(unscanned);
         self.scanned = self.bytes.len();
-        // 失败或截断的 SQL 可能缺少闭合引号。完整指标尾段仍可标识记录结束。
-        self.sql_state == SqlState::Text || super::indicators::split(unscanned).1.complete
+        if self.sql_state == SqlState::Text {
+            return true;
+        }
+        // 字符串或注释里也会出现时间戳和指标，恢复必须有下一条记录的证据。
+        if !valid || !has_metadata_prefix(prefix) {
+            return false;
+        }
+        let Some(next) = Header::parse(prefix) else {
+            return truncated;
+        };
+        // 不能用截断的 SQL 前缀判断引号是否配对。
+        if !truncated && self.sql_state.closes_on(next.content) {
+            return false;
+        }
+        next.looks_like_record() || super::indicators::split(unscanned).0.len() < unscanned.len()
     }
 
     // chunk 从物理行开头或上个分块末尾开始，最多包含一个末尾换行。
     fn push(&mut self, chunk: &[u8]) -> Option<Result<Sqllog, ParseError>> {
+        // BOM 是文件前缀，不属于第一条记录，也不计入记录上限。
+        let chunk = if self.current_line == 1 && self.at_line_start {
+            chunk.strip_prefix(b"\xef\xbb\xbf").unwrap_or(chunk)
+        } else {
+            chunk
+        };
         let mut previous = None;
         if self.at_line_start && self.starts_record(chunk) {
             previous = self.finish();
@@ -133,12 +116,7 @@ impl RecordBuffer {
     }
 
     fn finish(&mut self) -> Option<Result<Sqllog, ParseError>> {
-        let record_len = self
-            .bytes
-            .strip_suffix(b"\r\n")
-            .or_else(|| self.bytes.strip_suffix(b"\n"))
-            .unwrap_or(&self.bytes)
-            .len();
+        let record_len = self.record_len();
         self.bytes.truncate(record_len);
         let result = if self.oversized || record_len > self.max_bytes {
             Some(Err(ParseError::RecordTooLarge {
@@ -148,9 +126,10 @@ impl RecordBuffer {
         } else if record_len == 0 {
             None
         } else {
+            let encoding = self.encoding.for_record(&self.bytes);
             Some(parse_record_with_hint(
                 &mut self.bytes,
-                self.encoding,
+                encoding,
                 self.start_line,
             ))
         };
@@ -171,17 +150,11 @@ impl RecordBuffer {
     }
 }
 
-const TIMESTAMP_LEN: usize = 23;
-// 超限恢复时需要看到时间戳后的空格和左括号。
-const HEADER_PREFIX_LEN: usize = TIMESTAMP_LEN + b" (".len();
+// 行首跨读取缓冲区时只预读有限字节，不缓存整条超限记录。
+const HEADER_PREFIX_LEN: usize = 512;
 
 impl LogIterator {
-    pub(super) fn new(
-        file: File,
-        path: PathBuf,
-        encoding: FileEncodingHint,
-        max_bytes: usize,
-    ) -> Self {
+    pub(super) fn new(file: File, path: PathBuf, encoding: Decoding, max_bytes: usize) -> Self {
         Self {
             reader: BufReader::with_capacity(64 * 1024, file),
             path,

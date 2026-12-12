@@ -1,8 +1,10 @@
 mod builder;
 mod decode;
 mod encoding;
+mod header;
 mod indicators;
 mod iterator;
+mod sql;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +27,7 @@ fn open_input(path: &Path) -> Result<File, ParseError> {
 /// 打开文件并以流式方式逐行读取，内存占用与文件大小无关。
 pub struct LogParser {
     path: PathBuf,
-    encoding: FileEncodingHint,
+    encoding: encoding::Decoding,
     max_record_bytes: usize,
 }
 

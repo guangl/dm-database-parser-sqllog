@@ -1,7 +1,7 @@
 use std::io::Seek;
 use std::path::{Path, PathBuf};
 
-use super::{FileEncodingHint, LogIterator, LogParser, open_input};
+use super::{FileEncodingHint, LogIterator, LogParser, encoding::Decoding, open_input};
 use crate::error::{IoOperation, ParseError};
 
 /// 配置并构建 [`LogParser`] 的构建器模式 API。
@@ -27,7 +27,7 @@ impl LogParserBuilder {
         self
     }
 
-    /// 限制单条原始记录的字节数，默认无限制。记录内的换行计入，末尾的 LF 或 CRLF 除外。
+    /// 限制单条原始记录的字节数，默认无限制。记录内的换行计入，文件起始的 UTF-8 BOM 和记录末尾的 LF 或 CRLF 除外。
     /// 超限时迭代器返回一次 [`ParseError::RecordTooLarge`]，随后可继续读取下一条记录。
     pub fn max_record_bytes(mut self, bytes: usize) -> Self {
         self.max_record_bytes = bytes;
@@ -39,8 +39,8 @@ impl LogParserBuilder {
     /// 未指定编码时，分别从文件头尾读取最多 64 KiB 和 4 KiB 用于编码探测。
     pub fn build(self) -> Result<LogParser, ParseError> {
         let encoding = match self.encoding_hint {
-            Some(hint) => hint,
-            None => FileEncodingHint::detect(&mut open_input(&self.path)?, &self.path)?,
+            Some(hint) => Decoding::Hint(hint),
+            None => Decoding::detect(&mut open_input(&self.path)?, &self.path)?,
         };
         Ok(LogParser {
             path: self.path,
@@ -53,9 +53,9 @@ impl LogParserBuilder {
     pub fn records(self) -> Result<LogIterator, ParseError> {
         let mut file = open_input(&self.path)?;
         let encoding = match self.encoding_hint {
-            Some(hint) => hint,
+            Some(hint) => Decoding::Hint(hint),
             None => {
-                let detected = FileEncodingHint::detect(&mut file, &self.path)?;
+                let detected = Decoding::detect(&mut file, &self.path)?;
                 file.rewind()
                     .map_err(|error| IoOperation::Seek.report(&self.path, error))?;
                 detected
