@@ -1,6 +1,8 @@
 mod builder;
 mod decode;
 mod encoding;
+mod framing;
+mod header;
 mod indicators;
 mod iterator;
 #[cfg(test)]

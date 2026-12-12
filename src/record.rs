@@ -48,6 +48,14 @@ pub enum ExecutionTime {
 }
 
 impl ExecutionTime {
+    pub(crate) fn milliseconds(self) -> f32 {
+        let ms = match self {
+            Self::Milliseconds(value) => value.as_f64(),
+            Self::Microseconds(value) => value.as_f64() / 1000.0,
+        };
+        ms.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+
     /// 返回日志中的耗时数值及单位（`ms` 或 `us`）。
     pub fn into_parts(self) -> (DurationValue, &'static str) {
         match self {
@@ -98,15 +106,15 @@ pub struct Sqllog {
     pub sql: String,
 
     // ── 性能指标 ──
-    /// 执行时间（毫秒）。日志中的微秒值会换算为毫秒，无指标时为 0.0。
+    /// 执行时间（毫秒）。缺失或单位未知时为 0.0，超出 f32 范围时取边界值。
     pub exectime: f32,
 
     /// 未统一单位的执行耗时。缺失、无效或未知单位时为 None。
     pub source_exectime: Option<ExecutionTime>,
 
-    /// 影响的行数，无指标时为 0
+    /// 影响的行数，缺失或超出 u32 范围时为 0
     pub rowcount: u32,
 
-    /// 执行 ID，无指标时为 0
+    /// 执行 ID，缺失或超出 i64 范围时为 0
     pub exec_id: i64,
 }
