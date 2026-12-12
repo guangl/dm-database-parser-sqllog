@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use crate::{FileEncodingHint, Filter, LogParserBuilder, ParseError, Sqllog};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// 异步日志解析器。
@@ -35,10 +35,9 @@ pub struct AsyncLogParser {
 }
 
 impl AsyncLogParser {
-    /// 创建一个新的 `AsyncLogParser`，使用默认编码（自动探测）。
+    /// 创建一个新的 `AsyncLogParser`，默认按字段尝试 UTF-8 和 GB18030。
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
-            // 异步入口默认对每条记录的字段分别尝试 UTF-8 和 GB18030。
             builder: LogParserBuilder::new(path).encoding_hint(FileEncodingHint::Auto),
             filter: None,
         }
@@ -95,14 +94,8 @@ impl AsyncLogParser {
             if sender.is_closed() {
                 return Ok(());
             }
-            let mut records = self.builder.records()?;
-            while !sender.is_closed() {
-                let Some(item) = records.next() else { break };
-                if let (Some(filter), Ok(record)) = (&self.filter, &item)
-                    && !filter.matches(record)
-                {
-                    continue;
-                }
+            let records = self.builder.records()?;
+            for item in records.filter_until(self.filter, || sender.is_closed()) {
                 if sender.blocking_send(item).is_err() {
                     break;
                 }
@@ -117,8 +110,8 @@ impl AsyncLogParser {
 
     /// 在阻塞线程池中解析日志文件，返回所有匹配的记录。
     ///
-    /// 行为与同步 [`LogIterator`](crate::LogIterator) 一致：
-    /// 任意一条记录解析失败即返回 `Err`，不会静默丢弃错误记录。
+    /// 任意一条记录解析失败即返回 `Err`。丢弃尚未完成的 future 后，
+    /// 阻塞任务会在下一次读取记录前停止，已开始的文件读取不会被中断。
     ///
     /// # 错误
     ///
@@ -129,12 +122,16 @@ impl AsyncLogParser {
     ///
     /// 在 Tokio 运行时外轮询此 future 时，`spawn_blocking` 会 panic。
     pub async fn parse(self) -> Result<Vec<Sqllog>, AsyncError> {
+        // 接收端与 future 同寿命。取消时由阻塞线程自行退出，避免继续收集整份文件。
+        let (cancel_check, _guard) = oneshot::channel::<()>();
         tokio::task::spawn_blocking(move || -> Result<Vec<Sqllog>, ParseError> {
-            let records = self.builder.records()?;
-            match self.filter {
-                Some(filter) => records.apply_filter_keep_errors(filter).collect(),
-                None => records.collect(),
+            if cancel_check.is_closed() {
+                return Ok(Vec::new());
             }
+            self.builder
+                .records()?
+                .filter_until(self.filter, || cancel_check.is_closed())
+                .collect()
         })
         .await
         .map_err(|e| AsyncError::Panic(e.to_string()))?
