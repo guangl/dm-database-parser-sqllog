@@ -1,17 +1,15 @@
 use std::borrow::Cow;
 use std::mem;
+use std::ops::Range;
 
 use memchr::memchr;
 
 use super::{
-    FileEncodingHint,
+    FileEncodingHint, LARGE_RECORD_BYTES,
     header::{Header, strip_separator},
     indicators,
 };
 use crate::{ParseError, Sqllog};
-
-// 小记录反复使用迭代器的缓冲区；大 SQL 可将同一块内存交给调用方。
-pub(super) const LARGE_RECORD_BYTES: usize = 1024 * 1024;
 
 fn first_line(bytes: &[u8]) -> &[u8] {
     let line = &bytes[..memchr(b'\n', bytes).unwrap_or(bytes.len())];
@@ -26,7 +24,7 @@ fn invalid_format(line: &[u8], line_number: u64, encoding: FileEncodingHint) -> 
     }
 }
 
-pub(super) fn parse_record_with_hint(
+pub(super) fn parse(
     bytes: &mut Vec<u8>,
     encoding: FileEncodingHint,
     line_number: u64,
@@ -53,25 +51,22 @@ pub(super) fn parse_record_with_hint(
     Ok(record)
 }
 
-fn decode_sql(
-    bytes: &mut Vec<u8>,
-    sql: std::ops::Range<usize>,
-    encoding: FileEncodingHint,
-) -> String {
-    let body = &bytes[sql.clone()];
-    let body_len = body.len();
-    if body_len >= LARGE_RECORD_BYTES
-        && body_len >= bytes.len() - body_len
-        && (encoding != FileEncodingHint::Gb18030 || body.is_ascii())
+// 大 SQL 占整条记录至少一半时复用原始分配，避免短 SQL 长期持有大段元数据的空间。
+fn decode_sql(bytes: &mut Vec<u8>, range: Range<usize>, encoding: FileEncodingHint) -> String {
+    let body = &bytes[range.clone()];
+    if body.len() < LARGE_RECORD_BYTES
+        || body.len() < bytes.len() - body.len()
+        || (encoding == FileEncodingHint::Gb18030 && !body.is_ascii())
     {
-        let mut owned = mem::take(bytes);
-        owned.copy_within(sql, 0);
-        owned.truncate(body_len);
-        String::from_utf8(owned)
-            .unwrap_or_else(|error| encoding.decode_lossy(error.as_bytes()).into_owned())
-    } else {
-        encoding.decode_lossy(body).into_owned()
+        return encoding.decode_lossy(body).into_owned();
     }
+
+    let mut owned = mem::take(bytes);
+    let len = range.len();
+    owned.copy_within(range, 0);
+    owned.truncate(len);
+    String::from_utf8(owned)
+        .unwrap_or_else(|error| encoding.decode_lossy(error.as_bytes()).into_owned())
 }
 
 /// 只有以方括号包住、不含空白、长度为 1 到 32 字节的标签才从正文移除。

@@ -4,9 +4,8 @@ use std::iter::FusedIterator;
 use std::path::PathBuf;
 
 use super::{
-    FileEncodingHint,
-    decode::{LARGE_RECORD_BYTES, parse_record_with_hint},
-    framing::{Frame, FrameReader},
+    FileEncodingHint, decode,
+    framing::{Frame, FrameReader, clear_record},
 };
 use crate::{IoOperation, ParseError, Sqllog};
 
@@ -16,7 +15,6 @@ pub struct LogIterator {
     path: PathBuf,
     encoding: FileEncodingHint,
     bytes: Vec<u8>,
-    done: bool,
 }
 
 impl LogIterator {
@@ -31,7 +29,6 @@ impl LogIterator {
             path,
             encoding,
             bytes: Vec::new(),
-            done: false,
         }
     }
 }
@@ -40,16 +37,9 @@ impl Iterator for LogIterator {
     type Item = Result<Sqllog, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let item = match self.frames.read(&mut self.bytes) {
-            Ok(Frame::End) => {
-                self.done = true;
-                return None;
-            }
+        let result = match self.frames.read(&mut self.bytes) {
             Ok(Frame::Record { line_number }) => {
-                parse_record_with_hint(&mut self.bytes, self.encoding, line_number)
+                decode::parse(&mut self.bytes, self.encoding, line_number)
             }
             Ok(Frame::TooLarge {
                 line_number,
@@ -58,16 +48,11 @@ impl Iterator for LogIterator {
                 line_number,
                 max_bytes,
             }),
-            Err(error) => {
-                self.done = true;
-                Err(IoOperation::Read.report(&self.path, error))
-            }
+            Ok(Frame::End) => return None,
+            Err(error) => Err(IoOperation::Read.report(&self.path, error)),
         };
-        // 超限、转码和大元数据都可能留下空闲的大缓冲区。
-        if self.bytes.capacity() >= LARGE_RECORD_BYTES {
-            self.bytes = Vec::new();
-        }
-        Some(item)
+        clear_record(&mut self.bytes);
+        Some(result)
     }
 }
 

@@ -64,13 +64,19 @@ impl FileEncodingHint {
                 .read_to_end(&mut sample)
                 .map_err(|error| IoOperation::Read.report(path, error))?;
         }
-        // 相邻样本按整段验证。中间确实有缺口时，两端可能各只采到一个 UTF-8 字符的一部分。
-        let gap = tail_start > head_len;
-        let (head, tail) = sample.split_at(if gap { head_len as usize } else { sample.len() });
+        let gap = (tail_start > head_len).then_some(head_len as usize);
+        Ok(Self::from_sample(&sample, gap))
+    }
+
+    // 相邻样本按整段验证。中间确实有缺口时，两端可能各只采到一个 UTF-8 字符的一部分。
+    fn from_sample(sample: &[u8], gap: Option<usize>) -> Self {
+        let (head, tail) = sample.split_at(gap.unwrap_or(sample.len()));
         let head = match str::from_utf8(head) {
             Ok(_) => head,
-            Err(error) if gap && error.error_len().is_none() => &head[..error.valid_up_to()],
-            Err(_) => return Ok(Self::Gb18030),
+            Err(error) if gap.is_some() && error.error_len().is_none() => {
+                &head[..error.valid_up_to()]
+            }
+            Err(_) => return Self::Gb18030,
         };
         let cut = tail
             .iter()
@@ -78,13 +84,29 @@ impl FileEncodingHint {
             .take_while(|&&b| (0x80..=0xbf).contains(&b))
             .count();
         let tail = &tail[cut..];
-        Ok(if str::from_utf8(tail).is_err() {
+        if str::from_utf8(tail).is_err() {
             Self::Gb18030
         } else if head.is_ascii() && tail.is_ascii() {
             // ASCII 同时兼容两种编码。留到字段包含非 ASCII 时再判断。
             Self::Auto
         } else {
             Self::Utf8
-        })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileEncodingHint::{self, Auto, Gb18030, Utf8};
+
+    #[test]
+    fn only_disjoint_samples_may_end_in_a_partial_character() {
+        let detect = FileEncodingHint::from_sample;
+        assert_eq!(detect(b"\xe8\xbe", None), Gb18030);
+        assert_eq!(detect(b"\xe8\xbe\xa6", Some(2)), Auto);
+        assert_eq!(detect(b"\xe8\xbe\xa6", None), Utf8);
+        assert_eq!(detect(b"\xff\x80", Some(1)), Gb18030);
+        assert_eq!(detect(b"x\x80\x80\x80\x80", Some(1)), Gb18030);
+        assert_eq!(detect(b"abc\xd6\xd0", Some(3)), Gb18030);
     }
 }

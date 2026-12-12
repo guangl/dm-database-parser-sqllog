@@ -4,10 +4,11 @@ use std::io::{self, BufRead, Read};
 
 use memchr::memchr;
 
+use super::LARGE_RECORD_BYTES;
 use super::header::{Header, TIMESTAMP_LEN, has_metadata_prefix, is_timestamp_start};
 
 // 足以容纳时间戳、常规元数据首字段及分隔符。跨缓冲区时最多预读这么多字节。
-const PREFIX_LEN: usize = TIMESTAMP_LEN + 32;
+pub(super) const PREFIX_LEN: usize = TIMESTAMP_LEN + 32;
 
 pub(super) enum Frame {
     End,
@@ -19,6 +20,7 @@ pub(super) struct FrameReader<R> {
     reader: R,
     prefix: Vec<u8>,
     line: u64,
+    finished: bool,
     max_bytes: usize,
 }
 
@@ -28,16 +30,30 @@ impl<R: BufRead> FrameReader<R> {
             reader,
             prefix: Vec::new(),
             line: 1,
+            finished: false,
             max_bytes,
         }
     }
 
     pub(super) fn read(&mut self, bytes: &mut Vec<u8>) -> io::Result<Frame> {
+        if self.finished {
+            return Ok(Frame::End);
+        }
         bytes.clear();
+        let result = self.read_frame(bytes);
+        if result.is_err() {
+            self.finished = true;
+        }
+        result
+    }
+
+    fn read_frame(&mut self, bytes: &mut Vec<u8>) -> io::Result<Frame> {
         let mut line_number = self.line;
         let mut at_line_start = true;
-        let mut oversized = false;
-        let mut sql = SqlContext::default();
+        let mut record = RecordState::Reading {
+            sql: SqlState::Text,
+            scanned: 0,
+        };
 
         loop {
             let buffered = !self.prefix.is_empty();
@@ -49,6 +65,7 @@ impl<R: BufRead> FrameReader<R> {
                     result => result?,
                 };
                 if buf.is_empty() {
+                    self.finished = true;
                     break;
                 }
                 if at_line_start && buf.len() < PREFIX_LEN && !buf.contains(&b'\n') {
@@ -60,17 +77,11 @@ impl<R: BufRead> FrameReader<R> {
                 buf
             };
 
-            // 边界判断只需看行首，不预先遍历下一条记录。
-            if at_line_start && (oversized || !bytes.is_empty()) {
-                let prefix = &buf[..buf.len().min(PREFIX_LEN)];
-                if is_timestamp_start(prefix)
-                    && (oversized
-                        || has_metadata_prefix(prefix)
-                        || record_len(bytes) > self.max_bytes
-                        || !sql.is_open(bytes))
-                {
-                    break;
-                }
+            // 只预览前缀，下一条记录的首段仍由下一次读取处理。
+            if at_line_start
+                && record.ends_before(bytes, &buf[..buf.len().min(PREFIX_LEN)], self.max_bytes)
+            {
+                break;
             }
             let consumed = memchr(b'\n', buf).map_or(buf.len(), |i| i + 1);
             let chunk = &buf[..consumed];
@@ -82,16 +93,10 @@ impl<R: BufRead> FrameReader<R> {
 
             let newline = chunk.ends_with(b"\n");
             self.line += u64::from(newline);
-            if !oversized {
-                if at_line_start && bytes.is_empty() && matches!(chunk, b"\n" | b"\r\n") {
-                    line_number = self.line;
-                } else if chunk.len() <= self.max_bytes.saturating_add(2) - bytes.len() {
-                    // 预留 CRLF，确定边界后才知道换行是否属于 SQL。
-                    bytes.extend_from_slice(chunk);
-                } else {
-                    oversized = true;
-                    bytes.clear();
-                }
+            if at_line_start && record.is_empty(bytes) && matches!(chunk, b"\n" | b"\r\n") {
+                line_number = self.line;
+            } else {
+                record.append(bytes, chunk, self.max_bytes);
             }
             at_line_start = newline;
             if buffered {
@@ -101,18 +106,7 @@ impl<R: BufRead> FrameReader<R> {
             }
         }
 
-        let len = record_len(bytes);
-        bytes.truncate(len);
-        Ok(if oversized || len > self.max_bytes {
-            Frame::TooLarge {
-                line_number,
-                max_bytes: self.max_bytes,
-            }
-        } else if len == 0 {
-            Frame::End
-        } else {
-            Frame::Record { line_number }
-        })
+        Ok(record.finish(bytes, line_number, self.max_bytes))
     }
 }
 
@@ -124,25 +118,77 @@ fn record_len(bytes: &[u8]) -> usize {
         .len()
 }
 
-#[derive(Default)]
-struct SqlContext {
-    state: SqlState,
-    scanned: usize,
+// 超限后不再保存正文，也不再根据已经丢弃的 SQL 判断边界。
+enum RecordState {
+    Reading { sql: SqlState, scanned: usize },
+    Discarding,
 }
 
-impl SqlContext {
-    fn is_open(&mut self, bytes: &[u8]) -> bool {
-        let unscanned = if self.scanned == 0 {
+impl RecordState {
+    fn is_empty(&self, bytes: &[u8]) -> bool {
+        bytes.is_empty() && matches!(self, Self::Reading { .. })
+    }
+
+    fn ends_before(&mut self, bytes: &[u8], line: &[u8], max_bytes: usize) -> bool {
+        if self.is_empty(bytes) || !is_timestamp_start(line) {
+            return false;
+        }
+        // 超限后任何时间戳都能恢复边界，确保下一条坏记录仍可独立报错。
+        let Self::Reading { sql, scanned } = self else {
+            return true;
+        };
+        if has_metadata_prefix(line) || record_len(bytes) > max_bytes {
+            return true;
+        }
+
+        // 只有含糊的时间戳才需要扫描 SQL，且每个字节最多扫描一次。
+        let unscanned = if *scanned == 0 {
             let Some(header) = Header::parse(bytes) else {
-                return false;
+                return true;
             };
             header.content
         } else {
-            &bytes[self.scanned..]
+            &bytes[*scanned..]
         };
-        self.state.scan(unscanned);
-        self.scanned = bytes.len();
-        self.state != SqlState::Text
+        sql.scan(unscanned);
+        *scanned = bytes.len();
+        *sql == SqlState::Text
+    }
+
+    fn append(&mut self, bytes: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+        if matches!(self, Self::Discarding) {
+            return;
+        }
+        // 给末尾可能出现的 CRLF 留两个字节，内部换行照常计入上限。
+        if chunk.len() <= max_bytes.saturating_add(2) - bytes.len() {
+            bytes.extend_from_slice(chunk);
+        } else {
+            *self = Self::Discarding;
+            clear_record(bytes);
+        }
+    }
+
+    fn finish(self, bytes: &mut Vec<u8>, line_number: u64, max_bytes: usize) -> Frame {
+        bytes.truncate(record_len(bytes));
+        if matches!(self, Self::Discarding) || bytes.len() > max_bytes {
+            Frame::TooLarge {
+                line_number,
+                max_bytes,
+            }
+        } else if bytes.is_empty() {
+            Frame::End
+        } else {
+            Frame::Record { line_number }
+        }
+    }
+}
+
+// 及时释放已丢弃的超限记录和转码后遗留的大缓冲区。
+pub(super) fn clear_record(bytes: &mut Vec<u8>) {
+    if bytes.capacity() >= LARGE_RECORD_BYTES {
+        *bytes = Vec::new();
+    } else {
+        bytes.clear();
     }
 }
 
