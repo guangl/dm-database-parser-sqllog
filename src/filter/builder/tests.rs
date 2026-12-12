@@ -492,3 +492,33 @@ async fn async_parser_reports_panics_from_filter_predicates() {
         matches!(result, Err(AsyncError::Panic(message)) if message.contains("test predicate"))
     );
 }
+
+#[cfg(all(feature = "async", not(miri)))]
+#[tokio::test]
+async fn cancelling_batch_stops_before_the_next_predicate_call() {
+    use crate::AsyncLogParser;
+    use std::{io::Write, sync::Mutex};
+
+    let mut log = tempfile::NamedTempFile::new().unwrap();
+    for i in 1..=3 {
+        writeln!(log, "2025-11-17 16:09:41.123 (EP[0]) SELECT {i}").unwrap();
+    }
+
+    // 把阻塞线程停在第一条记录上，确保取消发生在解析过程中。
+    let (entered, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let filter = FilterBuilder::new()
+        .add(move |_| {
+            entered.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv();
+            false
+        })
+        .build();
+    let batch = tokio::spawn(AsyncLogParser::new(log.path()).with_filter(filter).parse());
+    assert_eq!(calls.recv().await, Some(()));
+    batch.abort();
+    assert!(batch.await.unwrap_err().is_cancelled());
+    drop(release);
+    assert_eq!(calls.recv().await, None);
+}

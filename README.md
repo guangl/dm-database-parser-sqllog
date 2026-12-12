@@ -92,13 +92,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 从本仓库根目录运行 `cargo run --example batch_export -- sqllog.txt > records.csv` 可逐条导出 CSV。`exec_time` 和 `exec_time_unit` 分别保存耗时数值和日志单位。例如，`800(us)` 写作 `800,us`，`1.5(ms)` 写作 `1.5,ms`。耗时缺失或无法识别时，两列留空。
 
+## 解析规则（当前仓库源码）
+
+- 同步入口默认采样判断文件编码。已知同一条记录里有 UTF-8 和 GB18030 混用时，可设置 `encoding_hint(FileEncodingHint::Auto)`，每个元数据值、标签和 SQL 正文会单独判断。异步入口默认采用这一策略。两种编码都能解码的字节优先按 UTF-8 处理。
+- 解析器跳过文件开头的 UTF-8 BOM 和空行。元数据里的应用名可以包含空格和配对括号。元数据和标签之后各去掉至多一个分隔空格或制表符，SQL 内部的换行和其余缩进保留。
+- 只在记录末尾 256 字节内识别连续的执行指标。`MY_EXEC_ID` 等标识符不会截断 SQL。单位未知时，`source_exectime` 为 `None`，`exectime` 为 `0.0`。超出 `u32` 的行数或超出 `i64` 的执行 ID 记为 `0`，其余有效指标照常解析。
+
 ## 大日志排查（当前仓库源码）
 
-同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，扣除末尾的 LF 或 CRLF。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
+同步调用方可用 `LogParserBuilder::new(path).max_record_bytes(bytes).records()?`。上限按解码前的字节数计算，包含记录头、指标和内部换行，不计文件开头的 BOM 和记录末尾的 LF 或 CRLF。默认接受任意长度。超限返回一次 `ParseError::RecordTooLarge { line_number, max_bytes }`，下一次迭代继续读取下一条记录。
 
 如果需要完整读取一条正文为 100 MiB 的 SQL，可直接使用 `records(path)?`，也可为整条记录留足空间，例如 `.max_record_bytes(128 * 1024 * 1024)`。返回值 `Sqllog::sql` 持有完整的 UTF-8 字符串。大段有效 UTF-8 正文可复用输入缓冲区；GB18030 中文转为 UTF-8 时可能变长，转码期间还需保存原始字节。逐条处理并释放结果，可以避免多条大 SQL 同时驻留。
 
-启用 `async` 后，下面的函数每次只消费一条记录。队列最多存放 8 个待接收结果，队列满时解析线程会等待。单条记录上限、队列容量和调用方保留的结果数量共同影响进程内存。
+启用 `async` 后，下面的函数每次只消费一条记录。队列最多存放 8 个待接收结果，队列满时解析线程会等待。丢弃流或取消批量解析后，后台线程在读取下一条记录前退出。单条记录上限、队列容量和调用方保留的结果数量共同影响进程内存。
 
 ```rust,no_run
 use dm_database_parser_sqllog::{AsyncError, AsyncLogParser, ParseError};

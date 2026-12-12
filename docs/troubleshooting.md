@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `ParseError::IoError(String)` | `IO error: [SQLLOG-IO-xxx] <描述> target=<目标>；<系统消息>；<处理提示>`。打开文件、探测编码时读取或定位文件、迭代中读取下一行都可能失败。 | 记录传给解析器的路径及系统消息。提示文件不存在时，核对当前工作目录、文件名和日志轮转后的实际路径；权限不足时，用运行程序的账号检查文件读取权限和父目录访问权限；定位文件失败时，将输入完整复制到可读取的普通文件再解析。 |
 | `ParseError::FileNotFound { path }` | `file not found or inaccessible: <path>`。枚举中定义了此项，当前文件打开路径实际返回上面的 `IoError`。 | 调用方处理缺失文件时要覆盖 `IoError`。若上层直接报告此项，用消息中的路径核对文件位置及权限。 |
-| `ParseError::InvalidFormat { line_number, raw }` | `invalid format at line <N> \| raw: <首行>`。记录首行不足 23 字节、前 23 字节无法按 UTF-8 解码，或时间戳后的元数据缺少左括号或右括号。 | 按下节查看原文件第 N 行，对照同版本达梦产生的完整记录。检查文件是否从 SQL 中途截取、是否混入其他日志、元数据是否被截断。重新提取时保留整条多行 SQL。 |
+| `ParseError::InvalidFormat { line_number, raw }` | `invalid format at line <N> \| raw: <首行>`。记录首行不足 23 字节、时间戳格式不符，或时间戳之后未找到配对的元数据括号。当前源码按所选编码策略解码报错首行。 | 按下节查看原文件第 N 行，对照同版本达梦产生的完整记录。检查文件是否从 SQL 中途截取、是否混入其他日志、元数据是否被截断。重新提取时保留整条多行 SQL。 |
 | `ParseError::RecordTooLarge { line_number, max_bytes }` | `record at line <N> exceeds the limit of <B> bytes`。原始记录超过配置的字节上限。 | 从第 N 行核查原文。继续迭代可读取后续记录；要解析该条记录，可提高 `max_record_bytes` 后重新打开。 |
 | `AsyncError::Parse(ParseError)` | `parse error: <底层错误>`。批量 `parse()` 遇到首个错误即结束。逐条 `stream()` 透传错误，过滤器也保留错误。 | 展开内部 `ParseError`。要保留其余可读记录，可遍历同步迭代器，或在异步接收端的 `recv().await` 循环中处理格式或超限错误并继续读取。 |
 | `AsyncError::Panic(String)` | `blocking task panicked: <任务消息>`。等待 Tokio 阻塞任务时收到 `JoinError`。 | 阅读完整任务消息。若提示 panic，在同一输入上设置 `RUST_BACKTRACE=1` 重跑并定位栈帧；若提示任务取消，检查调用方是否提前关闭运行时。 |
@@ -113,7 +113,9 @@ sed -n '40,46p' "/path/to/sqllog.txt"
 2025-08-12 10:57:09.548 (EP[0] user:SYSDBA) [SEL] SELECT 1 EXECTIME: 1(ms) ROWCOUNT: 1(rows) EXEC_ID: 1.
 ```
 
-若记录变少但没有报错，先直接遍历 `records`。记录起点按行首时间戳的固定位置识别，多余前缀或损坏的时间戳可能让一行并入上一条 SQL。`skip_errors()`、`apply_filter()`、`filter_by_exec_time()` 和 `filter_by_sql_contains()` 都会丢弃迭代中的错误，包括 I/O 错误。需要过滤又要看到错误时使用 `apply_filter_keep_errors()`。
+若记录变少但没有报错，先直接遍历 `records`。记录起点按行首时间戳的固定位置识别，多余前缀或损坏的时间戳可能让一行并入上一条 SQL。当前源码对行首为 `20YY-MM-DD HH:MM:SS.mmm` 的候选行检查数字和分隔符。引号或块注释中的时间戳可作为 SQL 续行。若续行连元数据开头也与日志头相同，解析器会优先识别为新记录，以便从未闭合的 SQL 中恢复。已丢弃超限正文时，从下一个时间戳候选行继续。
+
+`skip_errors()`、`apply_filter()`、`filter_by_exec_time()` 和 `filter_by_sql_contains()` 都会丢弃迭代中的错误，包括 I/O 错误。需要过滤又要看到错误时使用 `apply_filter_keep_errors()`。
 
 下面的函数统计成功条数和格式错误条数。它会继续处理下一条格式正确的记录，文件读取失败时则向调用方返回错误。
 

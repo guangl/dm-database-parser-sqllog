@@ -1,93 +1,104 @@
 use memchr::{memchr, memrchr_iter};
 
-use crate::{DurationValue, ExecutionTime};
+use crate::{DurationValue, ExecutionTime, Sqllog};
 
 const TRAILER_WINDOW: usize = 256;
 
-#[derive(Default)]
-pub(super) struct Indicators {
-    pub(super) exectime: f32,
-    pub(super) source_exectime: Option<ExecutionTime>,
-    pub(super) rowcount: u32,
-    pub(super) exec_id: i64,
-}
-
-/// 分离 SQL 和末尾指标。SQL 本身可以包含指标关键字，只有数值验证通过才截断。
-pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
-    if let Some((start, fields)) = trailer_fields(content) {
-        let metrics = Indicators::parse(fields);
-        if metrics.source_exectime.is_some()
-            || metrics.exectime != 0.0
-            || metrics.rowcount != 0
-            || metrics.exec_id != 0
-        {
-            return (&content[..start], metrics);
-        }
+/// 从右向左只接受连续的完整指标。重复指标按日志中首次出现的值处理。
+pub(super) fn split<'a>(content: &'a [u8], record: &mut Sqllog) -> &'a [u8] {
+    let offset = content.len().saturating_sub(TRAILER_WINDOW);
+    let window = content[offset..].trim_ascii_end();
+    if !matches!(window.last(), Some(b'.' | b')')) {
+        return content;
     }
-    (content, Indicators::default())
+
+    let mut body = content;
+    for pos in memrchr_iter(b':', window) {
+        let colon = offset + pos;
+        let Some((key, start)) = indicator_key(content, colon, offset) else {
+            break;
+        };
+        let value = body[colon + 1..].trim_ascii();
+        let value = value.strip_suffix(b".").unwrap_or(value).trim_ascii_end();
+        if key.read(value, record).is_none() {
+            break;
+        }
+        body = &body[..start];
+    }
+    body
 }
 
-fn trailer_fields(content: &[u8]) -> Option<(usize, [Option<&[u8]>; 3])> {
-    let last = content.iter().rev().find(|&&b| b != b'\n' && b != b'\r');
-    if !matches!(last, Some(b'.' | b')')) {
+enum Indicator {
+    ExecId,
+    RowCount,
+    ExecTime,
+}
+
+fn indicator_key(content: &[u8], colon: usize, offset: usize) -> Option<(Indicator, usize)> {
+    let prefix = &content[offset..colon];
+    let (key, len) = if prefix.ends_with(b"EXEC_ID") {
+        (Indicator::ExecId, b"EXEC_ID".len())
+    } else if prefix.ends_with(b"ROWCOUNT") {
+        (Indicator::RowCount, b"ROWCOUNT".len())
+    } else if prefix.ends_with(b"EXECTIME") {
+        (Indicator::ExecTime, b"EXECTIME".len())
+    } else {
+        return None;
+    };
+    let start = colon - len;
+    // 即使关键词恰好落在窗口起点，也要查看它前面的实际字节。
+    if start != 0
+        && !content[start - 1].is_ascii_whitespace()
+        && !matches!(content[start - 1], b';' | b')')
+    {
         return None;
     }
-    let window_start = content.len().saturating_sub(TRAILER_WINDOW);
-    let window = &content[window_start..];
-    let mut offsets = [None; 3];
-    let mut trailer = None;
-    for colon in memrchr_iter(b':', window) {
-        let key = &window[..colon];
-        let (slot, len) = match key.last() {
-            Some(b'E') if key.ends_with(b"EXECTIME") => (0, b"EXECTIME".len()),
-            Some(b'T') if key.ends_with(b"ROWCOUNT") => (1, b"ROWCOUNT".len()),
-            Some(b'D') if key.ends_with(b"EXEC_ID") => (2, b"EXEC_ID".len()),
-            _ => continue,
-        };
-        // 每遇到一种新指标，尾段起点才向前移动。保留此时段内各指标的首次数值。
-        let new_key = offsets[slot].replace(colon + 1).is_none();
-        if new_key {
-            trailer = Some((window_start + colon - len, offsets));
-            if offsets.iter().all(Option::is_some) {
-                break;
-            }
-        }
-    }
-    trailer.map(|(start, offsets)| (start, offsets.map(|pos| pos.map(|pos| &window[pos..]))))
+    Some((key, start))
 }
 
-impl Indicators {
-    fn parse([exectime, rowcount, exec_id]: [Option<&[u8]>; 3]) -> Self {
-        let mut metrics = Self::default();
-        if let Some((text, unit)) = exectime.and_then(number_and_unit)
-            && let Some(duration) = DurationValue::parse(text)
-        {
-            if unit.starts_with(b"(us)") {
-                metrics.source_exectime = Some(ExecutionTime::Microseconds(duration));
-                metrics.exectime = (duration.as_f64() / 1000.0) as f32;
-            } else {
-                metrics.exectime = duration.as_f64() as f32;
-                if unit.starts_with(b"(ms)") {
-                    metrics.source_exectime = Some(ExecutionTime::Milliseconds(duration));
-                }
+impl Indicator {
+    fn read(self, value: &[u8], record: &mut Sqllog) -> Option<()> {
+        match self {
+            Self::ExecId => {
+                record.exec_id = integer(str::from_utf8(value).ok()?)?;
+            }
+            Self::RowCount => {
+                let (number, b"rows") = number_and_unit(value)? else {
+                    return None;
+                };
+                record.rowcount = integer(number)?;
+            }
+            Self::ExecTime => {
+                let (number, unit) = number_and_unit(value)?;
+                let duration = DurationValue::parse(number)?;
+                record.source_exectime = match unit {
+                    b"us" => Some(ExecutionTime::Microseconds(duration)),
+                    b"ms" => Some(ExecutionTime::Milliseconds(duration)),
+                    _ => None,
+                };
+                record.exectime = record
+                    .source_exectime
+                    .map_or(0.0, ExecutionTime::milliseconds);
             }
         }
-        metrics.rowcount = rowcount
-            .and_then(number_and_unit)
-            .and_then(|(text, _)| text.parse().ok())
-            .unwrap_or_default();
-        metrics.exec_id = exec_id
-            .and_then(|rest| {
-                let end = memchr(b'.', rest).unwrap_or(rest.len());
-                str::from_utf8(rest[..end].trim_ascii()).ok()?.parse().ok()
-            })
-            .unwrap_or_default();
-        metrics
+        Some(())
     }
 }
 
-fn number_and_unit(rest: &[u8]) -> Option<(&str, &[u8])> {
-    let end = memchr(b'(', rest)?;
-    let text = str::from_utf8(rest[..end].trim_ascii()).ok()?;
-    Some((text, &rest[end..]))
+// 全数字但超出目标字段范围时保留其余指标。含有非数字的文本仍属于 SQL。
+fn integer<T: std::str::FromStr + Default>(number: &str) -> Option<T> {
+    number.parse().ok().or_else(|| {
+        let digits = number.strip_prefix(['-', '+']).unwrap_or(number);
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(T::default)
+    })
+}
+
+fn number_and_unit(value: &[u8]) -> Option<(&str, &[u8])> {
+    let fields = value.strip_suffix(b")")?;
+    let open = memchr(b'(', fields)?;
+    let unit = &fields[open + 1..];
+    if unit.is_empty() || !unit.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    Some((str::from_utf8(fields[..open].trim_ascii()).ok()?, unit))
 }
