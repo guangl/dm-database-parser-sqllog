@@ -147,7 +147,10 @@ fn overflowing_counts_and_ids_do_not_hide_valid_execution_time() {
         "{TS} () SELECT 1 EXECTIME: 500(us) ROWCOUNT: 4294967296(rows) EXEC_ID: 9223372036854775808."
     ));
     assert_eq!(row.sql, "SELECT 1 ");
-    assert_eq!((row.exectime, row.rowcount, row.exec_id), (0.5, 0, 0));
+    assert_eq!(
+        (row.exectime, row.rowcount, row.exec_id),
+        (0.5, u32::MAX, 0)
+    );
 }
 
 #[test]

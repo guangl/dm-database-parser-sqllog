@@ -175,3 +175,64 @@ fn regression_timestamp_inside_multiline_string() {
     assert_eq!(rows[0].sql, sql);
     assert_eq!(rows[1].sql, "SELECT 2");
 }
+
+#[test]
+#[cfg(not(miri))]
+fn regression_recover_spaced_header_after_oversize() {
+    let mut file = NamedTempFile::new().unwrap();
+    writeln!(file, "{HEADER}{}", "x".repeat(100)).unwrap();
+    writeln!(file, "2025-11-17 16:09:41.123 ( EP[1] user:b) SELECT 2").unwrap();
+    writeln!(file, "{HEADER}SELECT 3").unwrap();
+    let mut rows = LogParserBuilder::new(file.path())
+        .max_record_bytes(64)
+        .records()
+        .unwrap();
+    assert!(matches!(
+        rows.next(),
+        Some(Err(dm_database_parser_sqllog::ParseError::RecordTooLarge {
+            line_number: 1,
+            ..
+        }))
+    ));
+    let second = rows.next().unwrap().unwrap();
+    assert_eq!(
+        (second.ep, second.username.as_str(), second.sql.as_str()),
+        (1, "b", "SELECT 2")
+    );
+    assert_eq!(rows.next().unwrap().unwrap().sql, "SELECT 3");
+    assert!(rows.next().is_none());
+}
+
+#[test]
+#[cfg(not(miri))]
+fn regression_header_inside_multiline_sql() {
+    for (open, close) in [("'it''s", "'"), ("/*", "*/"), ("\"", "\"")] {
+        let mut file = NamedTempFile::new().unwrap();
+        let sql =
+            format!("SELECT {open}\n2025-11-17 16:09:41.123 (user:alice) last\n{HEADER}end{close}");
+        write!(file, "{HEADER}{sql}\n{HEADER}SELECT 2").unwrap();
+        let rows = records(file.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].sql, sql);
+        assert_eq!(rows[1].sql, "SELECT 2");
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn complete_metrics_terminate_unclosed_sql() {
+    let mut file = NamedTempFile::new().unwrap();
+    writeln!(
+        file,
+        "{HEADER}SELECT 'broken EXECTIME: 0(ms) ROWCOUNT: 0(rows) EXEC_ID: 0."
+    )
+    .unwrap();
+    writeln!(file, "{HEADER}SELECT 2").unwrap();
+    let mut rows = records(file.path()).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().sql, "SELECT 'broken ");
+    assert_eq!(rows.next().unwrap().unwrap().sql, "SELECT 2");
+    assert!(rows.next().is_none());
+}
