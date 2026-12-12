@@ -281,9 +281,9 @@ fn invalid_field_stops_at_the_last_valid_suffix() {
 }
 
 #[test]
-fn unknown_time_unit_preserves_value_without_inventing_a_unit() {
+fn unknown_time_unit_does_not_contribute_milliseconds() {
     let record = parse_record(&record_bytes("X ", "EXECTIME: 2.5(ns)")).unwrap();
     assert_eq!(record.sql, "X ");
-    assert_eq!(record.exectime, 2.5);
+    assert_eq!(record.exectime, 0.0);
     assert_eq!(record.source_exectime, None);
 }

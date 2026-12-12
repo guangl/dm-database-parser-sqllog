@@ -1,22 +1,18 @@
-//! 日志首行的轻量边界判断和完整字段解析共享同一份格式定义。
+//! 记录起点与首行解析共用相同的时间戳和元数据语法。
 
-use std::sync::LazyLock;
+use memchr::{memchr, memchr3_iter};
 
-use atoi::atoi;
-use memchr::memmem::Finder;
-use memchr::{memchr, memrchr};
-
+use super::FileEncodingHint;
 use crate::Sqllog;
 
-const TIMESTAMP_LEN: usize = 23;
-// 常规记录头中最长的首字段标记为 " (appname:"。
-pub(super) const HEADER_PREFIX_LEN: usize = TIMESTAMP_LEN + b" (appname:".len();
+pub(super) const TIMESTAMP_LEN: usize = 23;
 
 /// 记录起始行按时间戳前缀及固定分隔符识别。
 #[inline]
 pub(super) fn is_timestamp_start(line: &[u8]) -> bool {
     line.len() >= TIMESTAMP_LEN
         && line.starts_with(b"20")
+        && !line[..TIMESTAMP_LEN].contains(&b'\n')
         && line[4] == b'-'
         && line[7] == b'-'
         && line[10] == b' '
@@ -25,80 +21,130 @@ pub(super) fn is_timestamp_start(line: &[u8]) -> bool {
         && line[19] == b'.'
 }
 
-// 调用前已检查时间戳。合法的元数据前缀优先于上一条 SQL 中未闭合的引号。
-pub(super) fn has_metadata_prefix(line: &[u8]) -> bool {
-    line[TIMESTAMP_LEN..]
-        .trim_ascii_start()
-        .strip_prefix(b"(")
-        .is_some_and(|meta| meta.starts_with(b")") || starts_metadata_field(meta))
+/// 只消费格式自身的一个水平分隔符，保留 SQL 缩进和换行。
+pub(super) fn strip_separator(bytes: &[u8]) -> &[u8] {
+    match bytes {
+        [b' ' | b'\t', tail @ ..] => tail,
+        _ => bytes,
+    }
 }
 
-static META_END: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b") "));
+fn metadata_start(line: &[u8]) -> Option<&[u8]> {
+    trim_horizontal_start(line.get(TIMESTAMP_LEN..)?).strip_prefix(b"(")
+}
+
+fn trim_horizontal_start(mut rest: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', tail @ ..] = rest {
+        rest = tail;
+    }
+    rest
+}
+
+/// 常规元数据前缀用于从未闭合的引号或注释中恢复下一条记录。
+pub(super) fn has_metadata_prefix(line: &[u8]) -> bool {
+    metadata_start(line).is_some_and(|meta| {
+        let meta = trim_horizontal_start(meta);
+        meta.starts_with(b")") || starts_metadata_field(meta)
+    })
+}
 
 pub(super) struct Header<'a> {
     pub(super) timestamp: &'a str,
-    pub(super) metadata: &'a [u8],
+    metadata: &'a [u8],
     pub(super) content: &'a [u8],
 }
 
 impl<'a> Header<'a> {
     pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
-        let line = first_line(bytes);
-
-        let timestamp = str::from_utf8(line.get(..TIMESTAMP_LEN)?).ok()?;
-        let open = TIMESTAMP_LEN + memchr(b'(', &line[TIMESTAMP_LEN..])?;
-        let metadata_start = open + 1;
-        let metadata_and_body = &line[metadata_start..];
-        let close = META_END
-            .find(metadata_and_body)
-            .or_else(|| memrchr(b')', metadata_and_body))?;
-        let content = &bytes[metadata_start + close + 1..];
-        Some(Self {
-            timestamp,
-            metadata: &metadata_and_body[..close],
-            content: content.strip_prefix(b" ").unwrap_or(content),
-        })
-    }
-}
-
-pub(super) fn first_line(bytes: &[u8]) -> &[u8] {
-    let line = &bytes[..memchr(b'\n', bytes).unwrap_or(bytes.len())];
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-pub(super) fn read_metadata(metadata: &str, record: &mut Sqllog) {
-    let mut fields = metadata
-        .split(' ')
-        .filter(|token| !token.is_empty())
-        .peekable();
-    while let Some(field) = fields.next() {
-        if let Some(ep) = field.strip_prefix("EP[").and_then(|s| s.strip_suffix(']')) {
-            if let Some(value) = atoi::<u8>(ep.as_bytes()) {
-                record.ep = value;
-            }
-            continue;
+        // 分隔符匹配但数字损坏的记录仍要独立报错，不能拼入上一条 SQL。
+        if !is_timestamp_start(bytes) {
+            return None;
         }
-        let Some((key, value)) = field.split_once(':') else {
-            continue;
-        };
-        match key {
-            "sess" => record.sess_id = value.to_owned(),
-            "thrd" => record.thrd_id = value.to_owned(),
-            "user" => record.username = value.to_owned(),
-            "trxid" => record.trxid = value.to_owned(),
-            "stmt" => record.statement = value.to_owned(),
-            "ip" => record.client_ip = value.to_owned(),
-            "appname" if value.is_empty() => {
-                // 应用名可以与冒号分开，也可以留空并直接进入下一字段。
-                if let Some(name) = fields.next_if(|token| !starts_metadata_field(token.as_bytes()))
-                {
-                    record.appname = name.to_owned();
+        let ts = &bytes[..TIMESTAMP_LEN];
+        if ![
+            &ts[2..4],
+            &ts[5..7],
+            &ts[8..10],
+            &ts[11..13],
+            &ts[14..16],
+            &ts[17..19],
+            &ts[20..],
+        ]
+        .into_iter()
+        .all(|part| part.iter().all(u8::is_ascii_digit))
+        {
+            return None;
+        }
+
+        // 应用名称可能含括号。只扫描到首行的配对右括号，避免扫描整条大 SQL。
+        let rest = metadata_start(bytes)?;
+        let mut depth = 0usize;
+        for i in memchr3_iter(b'(', b')', b'\n', rest) {
+            match rest[i] {
+                b'(' => depth += 1,
+                b')' if depth == 0 => {
+                    return Some(Self {
+                        timestamp: str::from_utf8(ts).ok()?,
+                        metadata: &rest[..i],
+                        content: strip_separator(&rest[i + 1..]),
+                    });
                 }
+                b')' => depth -= 1,
+                _ => break,
             }
-            "appname" => record.appname = value.to_owned(),
-            _ => {}
+        }
+        None
+    }
+
+    pub(super) fn read_metadata(&self, encoding: FileEncodingHint, record: &mut Sqllog) {
+        let mut rest = self.metadata.trim_ascii_start();
+        while !rest.is_empty() {
+            let current = rest;
+            let (token, tail) = word(rest);
+            rest = tail;
+            if let Some(ep) = token
+                .strip_prefix(b"EP[")
+                .and_then(|s| s.strip_suffix(b"]"))
+            {
+                if let Some(value) = str::from_utf8(ep).ok().and_then(|s| s.parse().ok()) {
+                    record.ep = value;
+                }
+                continue;
+            }
+
+            let Some(colon) = memchr(b':', token) else {
+                continue;
+            };
+            let key = &token[..colon];
+            let mut value = &token[colon + 1..];
+            let field = match key {
+                b"sess" => &mut record.sess_id,
+                b"thrd" => &mut record.thrd_id,
+                b"user" => &mut record.username,
+                b"trxid" => &mut record.trxid,
+                b"stmt" => &mut record.statement,
+                b"ip" => &mut record.client_ip,
+                b"appname" => {
+                    // 应用名可为空，也可以包含空格。直到下一个字段才结束。
+                    while !rest.is_empty() && !starts_metadata_field(rest) {
+                        rest = word(rest).1;
+                    }
+                    value = current[colon + 1..current.len() - rest.len()].trim_ascii();
+                    &mut record.appname
+                }
+                _ => continue,
+            };
+            *field = encoding.decode_lossy(value).into_owned();
         }
     }
+}
+
+fn word(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let end = bytes
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(bytes.len());
+    (&bytes[..end], bytes[end..].trim_ascii_start())
 }
 
 fn starts_metadata_field(bytes: &[u8]) -> bool {

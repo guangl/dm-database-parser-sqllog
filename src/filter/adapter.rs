@@ -32,7 +32,17 @@ impl LogIterator {
         self,
         filter: Filter,
     ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        self.filter(move |item| filter.matches_or_error(item))
+        self.filter_until(filter, || false)
+    }
+
+    // 在取每条原始记录前检查取消，连续未命中过滤条件时也能及时停止。
+    pub(crate) fn filter_until(
+        mut self,
+        filter: Filter,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
+        std::iter::from_fn(move || if cancelled() { None } else { self.next() })
+            .filter(move |item| filter.matches_or_error(item))
     }
 
     fn matching_records(

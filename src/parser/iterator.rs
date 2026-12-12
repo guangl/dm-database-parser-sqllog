@@ -1,16 +1,17 @@
 use std::fs::File;
 use std::io::BufReader;
+use std::iter::FusedIterator;
 use std::path::PathBuf;
 
 use super::{
     FileEncodingHint, decode,
-    framing::{Frame, RecordReader, clear_record},
+    framing::{Frame, FrameReader, clear_record},
 };
 use crate::{IoOperation, ParseError, Sqllog};
 
 /// SQL 日志记录的流式迭代器。
 pub struct LogIterator {
-    reader: RecordReader<File>,
+    frames: FrameReader<BufReader<File>>,
     path: PathBuf,
     encoding: FileEncodingHint,
     bytes: Vec<u8>,
@@ -24,7 +25,7 @@ impl LogIterator {
         max_bytes: usize,
     ) -> Self {
         Self {
-            reader: RecordReader::new(BufReader::with_capacity(64 * 1024, file), max_bytes),
+            frames: FrameReader::new(BufReader::with_capacity(64 * 1024, file), max_bytes),
             path,
             encoding,
             bytes: Vec::new(),
@@ -36,7 +37,7 @@ impl Iterator for LogIterator {
     type Item = Result<Sqllog, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let result = match self.reader.read_into(&mut self.bytes) {
+        let result = match self.frames.read(&mut self.bytes) {
             Ok(Frame::Record { line_number }) => {
                 decode::parse(&mut self.bytes, self.encoding, line_number)
             }
@@ -47,10 +48,12 @@ impl Iterator for LogIterator {
                 line_number,
                 max_bytes,
             }),
-            Ok(Frame::Eof) => return None,
+            Ok(Frame::End) => return None,
             Err(error) => Err(IoOperation::Read.report(&self.path, error)),
         };
         clear_record(&mut self.bytes);
         Some(result)
     }
 }
+
+impl FusedIterator for LogIterator {}

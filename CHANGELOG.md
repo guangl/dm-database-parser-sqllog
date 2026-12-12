@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## 未发布
 
+- 分离记录切分、日志头解析和正文解码。修复 BOM 导致时间戳错位、带括号的应用名串入 SQL、标签后缩进丢失及超限记录吞掉后续错误的问题。
+- `FileEncodingHint::Auto` 按元数据值分别解码，格式错误中的原始首行遵循指定编码策略。
+- 修复 SQL 标识符被误当成指标、未知单位被当作毫秒、整数溢出导致其他指标丢失的问题。行数或执行 ID 超出对应整数范围时该字段为 0。
+- 同步和异步过滤共用错误透传逻辑。取消异步批量解析后，阻塞任务会在记录之间停止。
 - 新增 `LogParserBuilder::records()` 和同步、异步构建器的 `max_record_bytes`。超过上限的记录返回 `ParseError::RecordTooLarge` 并保留起始行号。穷举匹配 `ParseError` 的调用方需处理新增变体。
 - `AsyncLogParser::stream(capacity)` 支持有界队列、按序逐条接收结果及错误。批量调用仍可使用 `parse()`。
 - 记录按输入缓冲区分块组装，末尾的执行指标在一次反向扫描中定位。大段有效 UTF-8 SQL 可复用原始分配，避免解析期间同时保存两份完整正文。

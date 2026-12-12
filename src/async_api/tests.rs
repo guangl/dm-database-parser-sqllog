@@ -163,6 +163,44 @@ mod parse {
     }
 
     #[test]
+    fn cancellation_is_checked_even_between_filtered_out_records() {
+        let log =
+            write_log(format!("{}\n{}\n{}", record(1.0), record(2.0), record(3.0)).as_bytes());
+        let records = crate::records(log.path()).unwrap();
+        let filter = FilterBuilder::new().exec_time_gt(2.0).build();
+        let mut checks = 0;
+        let items: Vec<_> = records
+            .filter_until(filter, || {
+                checks += 1;
+                checks == 2
+            })
+            .collect();
+        assert!(items.is_empty());
+        assert_eq!(checks, 2);
+    }
+
+    #[tokio::test]
+    async fn batch_and_stream_preserve_the_same_filtered_multiline_sql() {
+        let log = write_log(format!(
+            "{}\n2025-11-17 16:09:42.123 (appname: Data (v1) Client) [SEL] \n  SELECT 2 EXECTIME: 2200(us) ROWCOUNT: 4294967296(rows) EXEC_ID: 9.",
+            record(1.0)
+        ).as_bytes());
+        let filter = || FilterBuilder::new().exec_time_gt(2.0).build();
+        let parser = || AsyncLogParser::new(log.path()).with_filter(filter());
+        let expected = crate::records(log.path())
+            .unwrap()
+            .apply_filter_keep_errors(filter())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].sql, "\n  SELECT 2 ");
+        assert_eq!(parser().parse().await.unwrap(), expected);
+        let mut stream = parser().stream(NonZeroUsize::MIN);
+        assert_eq!(stream.recv().await.unwrap().unwrap(), expected[0]);
+        assert!(stream.recv().await.is_none());
+    }
+
+    #[test]
     fn closed_stream_does_not_open_the_input() {
         let directory = tempfile::tempdir().unwrap();
         let parser = AsyncLogParser::new(directory.path().join("missing.log"));

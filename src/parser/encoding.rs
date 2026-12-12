@@ -32,6 +32,8 @@ impl FileEncodingHint {
         match self {
             Self::Utf8 => utf8(),
             Self::Auto => utf8().or_else(gb18030),
+            // 会话号、IP 等 ASCII 字段无需调用 GB18030 转码器。
+            Self::Gb18030 if bytes.is_ascii() => utf8(),
             Self::Gb18030 => gb18030().or_else(utf8),
         }
     }

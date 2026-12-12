@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use crate::{FileEncodingHint, Filter, FilterBuilder, LogParserBuilder, ParseError, Sqllog};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
 /// 异步日志解析器。
@@ -104,11 +104,9 @@ impl AsyncLogParser {
         if sender.is_closed() {
             return Ok(());
         }
-        let mut records = self.builder.records()?;
-        // 每条原始记录前检查关闭状态，即使过滤器一直没有命中也能及时退出。
-        while !sender.is_closed() {
-            let Some(item) = records.next() else { break };
-            if self.filter.matches_or_error(&item) && sender.blocking_send(item).is_err() {
+        let records = self.builder.records()?;
+        for item in records.filter_until(self.filter, || sender.is_closed()) {
+            if sender.blocking_send(item).is_err() {
                 break;
             }
         }
@@ -117,8 +115,8 @@ impl AsyncLogParser {
 
     /// 在阻塞线程池中解析日志文件，返回所有匹配的记录。
     ///
-    /// 行为与同步 [`LogIterator`](crate::LogIterator) 一致：
-    /// 任意一条记录解析失败即返回 `Err`，不会静默丢弃错误记录。
+    /// 任意一条记录解析失败即返回 `Err`。丢弃尚未完成的 future 后，
+    /// 阻塞任务会在下一次读取记录前停止，已开始的文件读取不会被中断。
     ///
     /// # 错误
     ///
@@ -129,10 +127,15 @@ impl AsyncLogParser {
     ///
     /// 在 Tokio 运行时外轮询此 future 时，`spawn_blocking` 会 panic。
     pub async fn parse(self) -> Result<Vec<Sqllog>, AsyncError> {
+        // 接收端与 future 同寿命。取消时由阻塞线程自行退出，避免继续收集整份文件。
+        let (cancel_check, _guard) = oneshot::channel::<()>();
         let worker = spawn_blocking(move || {
+            if cancel_check.is_closed() {
+                return Ok(Vec::new());
+            }
             self.builder
                 .records()?
-                .apply_filter_keep_errors(self.filter)
+                .filter_until(self.filter, || cancel_check.is_closed())
                 .collect()
         });
         worker_result(worker.await)
