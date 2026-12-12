@@ -21,6 +21,35 @@ pub(super) fn is_timestamp_start(line: &[u8]) -> bool {
         && line[19] == b'.'
 }
 
+pub(super) fn valid_timestamp(line: &[u8]) -> bool {
+    if !is_timestamp_start(line) {
+        return false;
+    }
+    // 只接受 2000 至 2099 年，此范围内能被 4 整除的年份均是闰年。
+    let pair = |i: usize| {
+        let a = line[i].wrapping_sub(b'0');
+        let b = line[i + 1].wrapping_sub(b'0');
+        if a < 10 && b < 10 {
+            a * 10 + b
+        } else {
+            u8::MAX
+        }
+    };
+    let year = pair(2);
+    let days = match pair(5) {
+        2 => 28 + u8::from(year.is_multiple_of(4)),
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year < 100
+        && (1..=days).contains(&pair(8))
+        && pair(11) < 24
+        && pair(14) < 60
+        && pair(17) < 60
+        && line[20..23].iter().all(u8::is_ascii_digit)
+}
+
 /// 只消费格式自身的一个水平分隔符，保留 SQL 缩进和换行。
 pub(super) fn strip_separator(bytes: &[u8]) -> &[u8] {
     match bytes {
@@ -55,27 +84,58 @@ pub(super) struct Header<'a> {
 }
 
 impl<'a> Header<'a> {
+    pub(super) fn has_fields(&self) -> bool {
+        self.metadata.contains(&b':')
+    }
+    // 前一条 SQL 未闭合时，单个形似字段的短语也可能是字符串的一部分。
+    pub(super) fn looks_like_record(&self) -> bool {
+        let body = self.content.trim_ascii_start();
+        if body.is_empty()
+            || body.starts_with(b"[")
+            || self
+                .metadata
+                .split(u8::is_ascii_whitespace)
+                .filter(|s| starts_metadata_field(s))
+                .nth(1)
+                .is_some()
+        {
+            return true;
+        }
+        let first = body
+            .split(|b| !b.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default();
+        const COMMANDS: &[&[u8]] = &[
+            b"SELECT",
+            b"INSERT",
+            b"UPDATE",
+            b"DELETE",
+            b"MERGE",
+            b"WITH",
+            b"CREATE",
+            b"ALTER",
+            b"DROP",
+            b"TRUNCATE",
+            b"CALL",
+            b"BEGIN",
+            b"DECLARE",
+            b"COMMIT",
+            b"ROLLBACK",
+            b"SET",
+            b"GRANT",
+            b"REVOKE",
+            b"EXPLAIN",
+            b"EXECUTE",
+        ];
+        COMMANDS.iter().any(|cmd| first.eq_ignore_ascii_case(cmd))
+    }
+
     pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
         // 分隔符匹配但数字损坏的记录仍要独立报错，不能拼入上一条 SQL。
-        if !is_timestamp_start(bytes) {
+        if !valid_timestamp(bytes) {
             return None;
         }
         let ts = &bytes[..TIMESTAMP_LEN];
-        if ![
-            &ts[2..4],
-            &ts[5..7],
-            &ts[8..10],
-            &ts[11..13],
-            &ts[14..16],
-            &ts[17..19],
-            &ts[20..],
-        ]
-        .into_iter()
-        .all(|part| part.iter().all(u8::is_ascii_digit))
-        {
-            return None;
-        }
-
         // 应用名称可能含括号。只扫描到首行的配对右括号，避免扫描整条大 SQL。
         let rest = metadata_start(bytes)?;
         let mut depth = 0usize;

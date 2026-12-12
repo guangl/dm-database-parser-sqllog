@@ -4,7 +4,8 @@ use std::iter::FusedIterator;
 use std::path::PathBuf;
 
 use super::{
-    FileEncodingHint, decode,
+    decode,
+    encoding::Decoding,
     framing::{Frame, FrameReader, clear_record},
 };
 use crate::{IoOperation, ParseError, Sqllog};
@@ -13,17 +14,12 @@ use crate::{IoOperation, ParseError, Sqllog};
 pub struct LogIterator {
     frames: FrameReader<BufReader<File>>,
     path: PathBuf,
-    encoding: FileEncodingHint,
+    encoding: Decoding,
     bytes: Vec<u8>,
 }
 
 impl LogIterator {
-    pub(super) fn new(
-        file: File,
-        path: PathBuf,
-        encoding: FileEncodingHint,
-        max_bytes: usize,
-    ) -> Self {
+    pub(super) fn new(file: File, path: PathBuf, encoding: Decoding, max_bytes: usize) -> Self {
         Self {
             frames: FrameReader::new(BufReader::with_capacity(64 * 1024, file), max_bytes),
             path,
@@ -39,7 +35,8 @@ impl Iterator for LogIterator {
     fn next(&mut self) -> Option<Self::Item> {
         let result = match self.frames.read(&mut self.bytes) {
             Ok(Frame::Record { line_number }) => {
-                decode::parse(&mut self.bytes, self.encoding, line_number)
+                let encoding = self.encoding.for_record(&self.bytes);
+                decode::parse(&mut self.bytes, encoding, line_number)
             }
             Ok(Frame::TooLarge {
                 line_number,

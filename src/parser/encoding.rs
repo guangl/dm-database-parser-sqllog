@@ -42,6 +42,22 @@ impl FileEncodingHint {
         self.decode(bytes)
             .unwrap_or_else(|| String::from_utf8_lossy(bytes))
     }
+}
+// 显式 Auto 保持逐字段解码。混合文件先确定本条记录的编码，再一起解码用户名和正文。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Decoding {
+    Hint(FileEncodingHint),
+    Mixed,
+}
+
+impl Decoding {
+    pub(super) fn for_record(self, bytes: &[u8]) -> FileEncodingHint {
+        match self {
+            Self::Hint(hint) => hint,
+            Self::Mixed if str::from_utf8(bytes).is_ok() => FileEncodingHint::Utf8,
+            Self::Mixed => FileEncodingHint::Gb18030,
+        }
+    }
 
     pub(super) fn detect(file: &mut File, path: &Path) -> Result<Self, ParseError> {
         const HEAD_SIZE: usize = 64 * 1024;
@@ -76,7 +92,7 @@ impl FileEncodingHint {
             Err(error) if gap.is_some() && error.error_len().is_none() => {
                 &head[..error.valid_up_to()]
             }
-            Err(_) => return Self::Gb18030,
+            Err(_) => return non_utf8_sample(head, tail),
         };
         let cut = tail
             .iter()
@@ -85,23 +101,38 @@ impl FileEncodingHint {
             .count();
         let tail = &tail[cut..];
         if str::from_utf8(tail).is_err() {
-            Self::Gb18030
+            non_utf8_sample(head, tail)
         } else if head.is_ascii() && tail.is_ascii() {
             // ASCII 同时兼容两种编码。留到字段包含非 ASCII 时再判断。
-            Self::Auto
+            Self::Hint(FileEncodingHint::Auto)
         } else {
-            Self::Utf8
+            Self::Hint(FileEncodingHint::Utf8)
         }
+    }
+}
+
+// 不能仅凭单个兼容 UTF-8 的双字节序列判定混合编码，例如 GB18030 的“鲁”。
+// 同时出现无效 UTF-8 和含三、四字节 UTF-8 字符的有效行时，按记录判断。
+fn non_utf8_sample(head: &[u8], tail: &[u8]) -> Decoding {
+    let mixed = [head, tail].into_iter().any(|bytes| {
+        bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.iter().any(|&b| b >= 0xe0) && str::from_utf8(line).is_ok())
+    });
+    if mixed {
+        Decoding::Mixed
+    } else {
+        Decoding::Hint(FileEncodingHint::Gb18030)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::FileEncodingHint::{self, Auto, Gb18030, Utf8};
+    use super::FileEncodingHint::{Auto, Gb18030, Utf8};
 
     #[test]
     fn only_disjoint_samples_may_end_in_a_partial_character() {
-        let detect = FileEncodingHint::from_sample;
+        let detect = |s: &[u8], gap| super::Decoding::from_sample(s, gap).for_record(s);
         assert_eq!(detect(b"\xe8\xbe", None), Gb18030);
         assert_eq!(detect(b"\xe8\xbe\xa6", Some(2)), Auto);
         assert_eq!(detect(b"\xe8\xbe\xa6", None), Utf8);

@@ -12,12 +12,18 @@ pub(super) fn split<'a>(content: &'a [u8], record: &mut Sqllog) -> &'a [u8] {
         return content;
     }
 
+    let mut seen = 0u8;
     let mut body = content;
     for pos in memrchr_iter(b':', window) {
         let colon = offset + pos;
         let Some((key, start)) = indicator_key(content, colon, offset) else {
             break;
         };
+        let bit = 1 << (key as u8);
+        if seen & bit != 0 && super::sql::SqlState::ends_in_line_comment(&content[..start]) {
+            break;
+        }
+        seen |= bit;
         let value = body[colon + 1..].trim_ascii();
         let value = value.strip_suffix(b".").unwrap_or(value).trim_ascii_end();
         if key.read(value, record).is_none() {
@@ -28,6 +34,7 @@ pub(super) fn split<'a>(content: &'a [u8], record: &mut Sqllog) -> &'a [u8] {
     body
 }
 
+#[derive(Clone, Copy)]
 enum Indicator {
     ExecId,
     RowCount,
@@ -66,7 +73,20 @@ impl Indicator {
                 let (number, b"rows") = number_and_unit(value)? else {
                     return None;
                 };
-                record.rowcount = integer(number)?;
+                record.rowcount = match number.parse::<u32>() {
+                    Ok(n) => n,
+                    Err(_)
+                        if number
+                            .strip_prefix('+')
+                            .unwrap_or(number)
+                            .bytes()
+                            .all(|b| b.is_ascii_digit())
+                            && number.ends_with(|c: char| c.is_ascii_digit()) =>
+                    {
+                        u32::MAX
+                    }
+                    Err(_) => integer(number)?,
+                };
             }
             Self::ExecTime => {
                 let (number, unit) = number_and_unit(value)?;

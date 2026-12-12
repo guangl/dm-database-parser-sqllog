@@ -5,6 +5,7 @@ mod framing;
 mod header;
 mod indicators;
 mod iterator;
+mod sql;
 #[cfg(test)]
 mod tests;
 

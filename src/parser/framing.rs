@@ -4,11 +4,11 @@ use std::io::{self, BufRead, Read};
 
 use memchr::memchr;
 
-use super::LARGE_RECORD_BYTES;
 use super::header::{Header, TIMESTAMP_LEN, has_metadata_prefix, is_timestamp_start};
+use super::{LARGE_RECORD_BYTES, indicators, sql::SqlState};
 
 // 足以容纳时间戳、常规元数据首字段及分隔符。跨缓冲区时最多预读这么多字节。
-pub(super) const PREFIX_LEN: usize = TIMESTAMP_LEN + 32;
+pub(super) const PREFIX_LEN: usize = 256;
 
 pub(super) enum Frame {
     End,
@@ -133,14 +133,25 @@ impl RecordState {
         if self.is_empty(bytes) || !is_timestamp_start(line) {
             return false;
         }
-        // 超限后任何时间戳都能恢复边界，确保下一条坏记录仍可独立报错。
-        let Self::Reading { sql, scanned } = self else {
-            return true;
-        };
-        if has_metadata_prefix(line) || record_len(bytes) > max_bytes {
-            return true;
+        let line = &line[..memchr(b'\n', line).map_or(line.len(), |i| i + 1)];
+        if matches!(self, Self::Discarding) || record_len(bytes) > max_bytes {
+            // 略过带缩进或括号内仅含普通文本的续行，保留可单独报错的坏记录。
+            if has_metadata_prefix(line) {
+                return true;
+            }
+            if let Some(next) = Header::parse(line) {
+                return next.looks_like_record() || next.has_fields();
+            }
+            return !line[TIMESTAMP_LEN..].starts_with(b"  ");
         }
-
+        let Self::Reading { sql, scanned } = self else {
+            unreachable!()
+        };
+        let valid = super::header::valid_timestamp(line);
+        let metadata = has_metadata_prefix(line);
+        if !valid && !metadata {
+            return false;
+        }
         // 只有含糊的时间戳才需要扫描 SQL，且每个字节最多扫描一次。
         let unscanned = if *scanned == 0 {
             let Some(header) = Header::parse(bytes) else {
@@ -152,7 +163,21 @@ impl RecordState {
         };
         sql.scan(unscanned);
         *scanned = bytes.len();
-        *sql == SqlState::Text
+        if *sql == SqlState::Text {
+            return true;
+        }
+        if !metadata || !valid {
+            return false;
+        }
+        let truncated = line.len() == PREFIX_LEN && !line.ends_with(b"\n");
+        let Some(next) = Header::parse(line) else {
+            return truncated;
+        };
+        if !truncated && sql.closes_on(next.content) {
+            return false;
+        }
+        next.looks_like_record()
+            || indicators::split(unscanned, &mut crate::Sqllog::default()).len() < unscanned.len()
     }
 
     fn append(&mut self, bytes: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
@@ -189,40 +214,6 @@ pub(super) fn clear_record(bytes: &mut Vec<u8>) {
         *bytes = Vec::new();
     } else {
         bytes.clear();
-    }
-}
-
-// 仅在时间戳后缺少常规元数据起始标记时，检查前文是否仍在跨行 SQL 中。
-#[derive(Clone, Copy, Default, PartialEq)]
-enum SqlState {
-    #[default]
-    Text,
-    Quoted(u8),
-    BlockComment,
-}
-
-impl SqlState {
-    // 输入总是完整物理行，因此转义引号和注释标记不会被分块拆开。
-    fn scan(&mut self, bytes: &[u8]) {
-        let mut chars = bytes.iter().copied().peekable();
-        while let Some(ch) = chars.next() {
-            match (*self, ch) {
-                (Self::Text, b'\'' | b'"') => *self = Self::Quoted(ch),
-                (Self::Text, b'-') if chars.next_if_eq(&b'-').is_some() => {
-                    chars.by_ref().find(|&c| c == b'\n');
-                }
-                (Self::Text, b'/') if chars.next_if_eq(&b'*').is_some() => {
-                    *self = Self::BlockComment
-                }
-                (Self::BlockComment, b'*') if chars.next_if_eq(&b'/').is_some() => {
-                    *self = Self::Text
-                }
-                (Self::Quoted(quote), _) if ch == quote && chars.next_if_eq(&ch).is_none() => {
-                    *self = Self::Text
-                }
-                _ => {}
-            }
-        }
     }
 }
 

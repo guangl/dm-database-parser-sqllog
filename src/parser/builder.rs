@@ -40,8 +40,8 @@ impl LogParserBuilder {
     /// 未指定编码时，分别从文件头尾读取最多 64 KiB 和 4 KiB 用于编码探测。
     pub fn build(self) -> Result<LogParser, ParseError> {
         let encoding = match self.encoding_hint {
-            Some(hint) => hint,
-            None => FileEncodingHint::detect(&mut open_input(&self.path)?, &self.path)?,
+            Some(hint) => super::encoding::Decoding::Hint(hint),
+            None => super::encoding::Decoding::detect(&mut open_input(&self.path)?, &self.path)?,
         };
         Ok(LogParser {
             path: self.path,
@@ -54,9 +54,9 @@ impl LogParserBuilder {
     pub fn records(self) -> Result<LogIterator, ParseError> {
         let mut file = open_input(&self.path)?;
         let encoding = match self.encoding_hint {
-            Some(hint) => hint,
+            Some(hint) => super::encoding::Decoding::Hint(hint),
             None => {
-                let detected = FileEncodingHint::detect(&mut file, &self.path)?;
+                let detected = super::encoding::Decoding::detect(&mut file, &self.path)?;
                 file.rewind()
                     .map_err(|error| IoOperation::Seek.report(&self.path, error))?;
                 detected
@@ -81,7 +81,7 @@ fn open_input(path: &Path) -> Result<File, ParseError> {
 /// 打开文件并以流式方式逐行读取，内存占用与文件大小无关。
 pub struct LogParser {
     path: PathBuf,
-    encoding: FileEncodingHint,
+    encoding: super::encoding::Decoding,
     max_record_bytes: usize,
 }
 
