@@ -34,6 +34,17 @@ fn main() -> Result<(), ParseError> {
 }
 ```
 
+## 选择读取方式（当前源码）
+
+| 入口 | 默认编码策略 | 读取与错误处理 |
+| --- | --- | --- |
+| `records(path)` 或 `LogParserBuilder::records()` | 采样文件头尾 | 采样和读取使用同一文件句柄，逐条返回记录或错误 |
+| `LogParserBuilder::build()` 后调用 `iter()` | 构建时采样，后续复用 | 每次 `iter()` 重新打开路径，适合重复读取或日志轮转 |
+| `AsyncLogParser::parse()` | 逐字段判断 | 收集匹配记录，遇到首个错误就返回 |
+| `AsyncLogParser::stream(capacity)` | 逐字段判断 | 按序交付匹配记录和错误，遇到格式或长度错误后可继续接收 |
+
+同步入口默认采样文件开头最多 64 KiB 和末尾最多 4 KiB。若同一文件混有 UTF-8 和 GB18030，可显式设置 `.encoding_hint(FileEncodingHint::Auto)`，跳过采样并在解码时优先尝试 UTF-8。同步和异步入口均支持该设置。
+
 ## 选择耗时字段
 
 展示或导出日志时，使用 `source_exectime` 保留原始单位。跨记录筛选慢 SQL 时，使用以毫秒计的 `exectime`。同一文件可以同时包含微秒和毫秒记录。

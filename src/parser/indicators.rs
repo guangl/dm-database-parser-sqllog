@@ -12,62 +12,53 @@ pub(super) struct Indicators {
     pub(super) exec_id: i64,
 }
 
-/// 从末尾逐项验证指标。每个值必须完整占据相邻指标之间的区间。
+/// 只截取从末尾连续验证成功的指标，SQL 末尾的空白原样保留。
 pub(super) fn split(content: &[u8]) -> (&[u8], Indicators) {
     let mut metrics = Indicators::default();
     let window_start = content.len().saturating_sub(TRAILER_WINDOW);
-    let window = &content[window_start..];
-    let mut end = window.trim_ascii_end().len();
-    if !matches!(window.get(..end).and_then(|s| s.last()), Some(b'.' | b')')) {
+    let window = content[window_start..].trim_ascii_end();
+    if !matches!(window.last(), Some(b'.' | b')')) {
         return (content, metrics);
     }
 
     let mut start = content.len();
-    for colon in memrchr_iter(b':', &window[..end]) {
-        let key = &window[..colon];
-        let value = window[colon + 1..end].trim_ascii();
-        let key_len = if key.ends_with(b"EXEC_ID") {
-            let number = value.strip_suffix(b".").unwrap_or(value).trim_ascii();
-            let Some(id) = str::from_utf8(number).ok().and_then(|s| s.parse().ok()) else {
-                break;
-            };
-            metrics.exec_id = id;
-            b"EXEC_ID".len()
-        } else if key.ends_with(b"ROWCOUNT") {
-            let Some((number, b"rows")) = number_and_unit(value) else {
-                break;
-            };
-            let Ok(count) = number.parse() else { break };
-            metrics.rowcount = count;
-            b"ROWCOUNT".len()
-        } else if key.ends_with(b"EXECTIME") {
-            let Some((number, unit)) = number_and_unit(value) else {
-                break;
-            };
-            let Some(duration) = DurationValue::parse(number) else {
-                break;
-            };
-            metrics.exectime = duration.as_f64() as f32;
-            metrics.source_exectime = match unit {
-                b"us" => {
-                    metrics.exectime = (duration.as_f64() / 1000.0) as f32;
-                    Some(ExecutionTime::Microseconds(duration))
-                }
-                b"ms" => Some(ExecutionTime::Milliseconds(duration)),
-                _ => None,
-            };
-            b"EXECTIME".len()
-        } else {
+    let mut end = window.len();
+    for colon in memrchr_iter(b':', window) {
+        let Some(offset) = metrics.read_field(&window[..colon], &window[colon + 1..end]) else {
             break;
         };
-        end = colon - key_len;
-        start = window_start + end;
+        end = offset;
+        start = window_start + offset;
     }
     (&content[..start], metrics)
 }
 
+impl Indicators {
+    // 验证完整的值后才更新指标，并返回键的起点。逆序读取使重复键保留最左值。
+    fn read_field(&mut self, prefix: &[u8], value: &[u8]) -> Option<usize> {
+        let value = value.trim_ascii();
+        let value = value.strip_suffix(b".").unwrap_or(value).trim_ascii_end();
+        if let Some(rest) = prefix.strip_suffix(b"EXEC_ID") {
+            self.exec_id = str::from_utf8(value).ok()?.parse().ok()?;
+            Some(rest.len())
+        } else if let Some(rest) = prefix.strip_suffix(b"ROWCOUNT") {
+            let (number, b"rows") = number_and_unit(value)? else {
+                return None;
+            };
+            self.rowcount = number.parse().ok()?;
+            Some(rest.len())
+        } else if let Some(rest) = prefix.strip_suffix(b"EXECTIME") {
+            let (number, unit) = number_and_unit(value)?;
+            let duration = DurationValue::parse(number)?;
+            (self.exectime, self.source_exectime) = execution_time(duration, unit);
+            Some(rest.len())
+        } else {
+            None
+        }
+    }
+}
+
 fn number_and_unit(value: &[u8]) -> Option<(&str, &[u8])> {
-    let value = value.strip_suffix(b".").unwrap_or(value).trim_ascii_end();
     let fields = value.strip_suffix(b")")?;
     let open = memchr(b'(', fields)?;
     let unit = &fields[open + 1..];
@@ -75,4 +66,17 @@ fn number_and_unit(value: &[u8]) -> Option<(&str, &[u8])> {
         return None;
     }
     Some((str::from_utf8(fields[..open].trim_ascii()).ok()?, unit))
+}
+
+fn execution_time(duration: DurationValue, unit: &[u8]) -> (f32, Option<ExecutionTime>) {
+    let value = duration.as_f64();
+    match unit {
+        b"us" => (
+            (value / 1000.0) as f32,
+            Some(ExecutionTime::Microseconds(duration)),
+        ),
+        b"ms" => (value as f32, Some(ExecutionTime::Milliseconds(duration))),
+        // 兼容已有日志，未知单位保留数值，但不推断原始单位。
+        _ => (value as f32, None),
+    }
 }

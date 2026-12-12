@@ -32,10 +32,7 @@ impl LogIterator {
         self,
         filter: Filter,
     ) -> impl Iterator<Item = Result<Sqllog, ParseError>> {
-        self.filter(move |item| match item {
-            Ok(record) => filter.matches(record),
-            Err(_) => true,
-        })
+        self.filter(move |item| filter.matches_or_error(item))
     }
 
     fn matching_records(

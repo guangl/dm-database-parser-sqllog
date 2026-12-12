@@ -6,9 +6,9 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::{FileEncodingHint, Filter, LogParserBuilder, ParseError, Sqllog};
+use crate::{FileEncodingHint, Filter, FilterBuilder, LogParserBuilder, ParseError, Sqllog};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
 /// 异步日志解析器。
 ///
@@ -31,16 +31,15 @@ use tokio::task::JoinHandle;
 /// ```
 pub struct AsyncLogParser {
     builder: LogParserBuilder,
-    filter: Option<Filter>,
+    filter: Filter,
 }
 
 impl AsyncLogParser {
-    /// 创建一个新的 `AsyncLogParser`，使用默认编码（自动探测）。
+    /// 创建一个新的 `AsyncLogParser`，默认逐字段尝试 UTF-8 和 GB18030。
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
-            // 异步入口默认对每条记录的字段分别尝试 UTF-8 和 GB18030。
             builder: LogParserBuilder::new(path).encoding_hint(FileEncodingHint::Auto),
-            filter: None,
+            filter: FilterBuilder::new().build(),
         }
     }
 
@@ -59,7 +58,7 @@ impl AsyncLogParser {
 
     /// 设置组合过滤器，消费 self 并返回新实例（链式调用）。
     pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.filter = Some(filter);
+        self.filter = filter;
         self
     }
 
@@ -91,28 +90,29 @@ impl AsyncLogParser {
     pub fn stream(self, capacity: NonZeroUsize) -> AsyncLogStream {
         let capacity = capacity.get().min(tokio::sync::Semaphore::MAX_PERMITS);
         let (sender, receiver) = mpsc::channel(capacity);
-        let worker = tokio::task::spawn_blocking(move || {
-            if sender.is_closed() {
-                return Ok(());
-            }
-            let mut records = self.builder.records()?;
-            while !sender.is_closed() {
-                let Some(item) = records.next() else { break };
-                if let (Some(filter), Ok(record)) = (&self.filter, &item)
-                    && !filter.matches(record)
-                {
-                    continue;
-                }
-                if sender.blocking_send(item).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        });
+        let worker = spawn_blocking(move || self.send_records(sender));
         AsyncLogStream {
             receiver,
             worker: Some(worker),
         }
+    }
+
+    fn send_records(
+        self,
+        sender: mpsc::Sender<Result<Sqllog, ParseError>>,
+    ) -> Result<(), ParseError> {
+        if sender.is_closed() {
+            return Ok(());
+        }
+        let mut records = self.builder.records()?;
+        // 每条原始记录前检查关闭状态，即使过滤器一直没有命中也能及时退出。
+        while !sender.is_closed() {
+            let Some(item) = records.next() else { break };
+            if self.filter.matches_or_error(&item) && sender.blocking_send(item).is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// 在阻塞线程池中解析日志文件，返回所有匹配的记录。
@@ -129,17 +129,20 @@ impl AsyncLogParser {
     ///
     /// 在 Tokio 运行时外轮询此 future 时，`spawn_blocking` 会 panic。
     pub async fn parse(self) -> Result<Vec<Sqllog>, AsyncError> {
-        tokio::task::spawn_blocking(move || -> Result<Vec<Sqllog>, ParseError> {
-            let records = self.builder.records()?;
-            match self.filter {
-                Some(filter) => records.apply_filter_keep_errors(filter).collect(),
-                None => records.collect(),
-            }
-        })
-        .await
-        .map_err(|e| AsyncError::Panic(e.to_string()))?
-        .map_err(AsyncError::Parse)
+        let worker = spawn_blocking(move || {
+            self.builder
+                .records()?
+                .apply_filter_keep_errors(self.filter)
+                .collect()
+        });
+        worker_result(worker.await)
     }
+}
+
+fn worker_result<T>(result: Result<Result<T, ParseError>, JoinError>) -> Result<T, AsyncError> {
+    result
+        .map_err(|error| AsyncError::Panic(error.to_string()))?
+        .map_err(AsyncError::Parse)
 }
 
 /// [`AsyncLogParser::stream`] 返回的有界记录接收端。
@@ -159,11 +162,7 @@ impl AsyncLogStream {
         // recv 可能被 select! 取消，等待完成前须保留 JoinHandle。
         let result = self.worker.as_mut()?.await;
         self.worker = None;
-        match result {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(Err(AsyncError::Parse(error))),
-            Err(error) => Some(Err(AsyncError::Panic(error.to_string()))),
-        }
+        worker_result(result).err().map(Err)
     }
 }
 

@@ -162,6 +162,64 @@ mod parse {
         assert!(matches!(parser().parse().await, Err(AsyncError::Parse(_))));
     }
 
+    #[test]
+    fn closed_stream_does_not_open_the_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let parser = AsyncLogParser::new(directory.path().join("missing.log"));
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        parser.send_records(sender).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_and_sync_filter_preserve_the_same_errors_and_values() {
+        let input = [
+            record(5.0),
+            "2025-11-17 16:09:43.456 missing metadata".into(),
+            record(20.0),
+            record(30.0) + &"x".repeat(256),
+            record(10.0),
+        ]
+        .join("\r\n");
+        let log = write_log(input.as_bytes());
+        let filter = || FilterBuilder::new().exec_time_gte(10.0).build();
+        let expected = LogParserBuilder::new(log.path())
+            .encoding_hint(FileEncodingHint::Auto)
+            .max_record_bytes(180)
+            .records()
+            .unwrap()
+            .apply_filter_keep_errors(filter())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            expected.as_slice(),
+            [
+                Err(ParseError::InvalidFormat { line_number: 3, .. }),
+                Ok(_),
+                Err(ParseError::RecordTooLarge { line_number: 6, .. }),
+                Ok(_)
+            ]
+        ));
+
+        let parser = || {
+            AsyncLogParser::new(log.path())
+                .max_record_bytes(180)
+                .with_filter(filter())
+        };
+        let mut stream = parser().stream(NonZeroUsize::MIN);
+        let mut actual = Vec::new();
+        while let Some(item) = stream.recv().await {
+            actual.push(item.map_err(|error| match error {
+                AsyncError::Parse(error) => error,
+                other => panic!("{other}"),
+            }));
+        }
+        assert_eq!(actual, expected);
+        let Err(AsyncError::Parse(first)) = parser().parse().await else {
+            panic!("batch parsing should return the first error");
+        };
+        assert_eq!(Err(first), expected[0]);
+    }
+
     #[tokio::test]
     async fn dropping_full_stream_releases_producer() {
         let log = write_log(
