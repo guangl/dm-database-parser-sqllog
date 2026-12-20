@@ -2,54 +2,28 @@
 name = "dm-database-parser-sqllog"
 version = "3.0.0-dev.2"
 edition = "2024"
-authors = ["guangl"]
 description = "一个高性能的达梦数据库 sqllog 日志解析库，支持 FilterBuilder 全字段链式过滤、AsyncLogParser tokio 异步接口和 LogParserBuilder 链式配置"
-license = "MIT"
-repository = "https://github.com/guangl/dm-database-parser-sqllog"
 documentation = "https://docs.rs/dm-database-parser-sqllog"
-keywords = ["sqllog", "parser", "dm-database", "dameng"]
-categories = ["parsing", "database", "text-processing"]
+repository = "https://github.com/guangl/dm-database-parser-sqllog"
+license = "MIT"
+keywords = ["dameng", "dm-database", "parser", "sqllog"]
+categories = ["database", "parsing", "text-processing"]
 exclude = [
-    "benches",
-    "docs",
-    "examples",
-    "sqllogs",
-    "target",
-    "tests",
-    ".github",
-    "*.json",
-    ".gitignore",
-    ".agents",
-    ".gsd",
-    ".bg-shell",
-    ".mcp.json",
-    "skills-lock.json",
+  "benches",
+  "docs",
+  "examples",
+  "sqllogs",
+  "target",
+  "tests",
+  ".github",
+  "*.json",
+  ".gitignore",
+  ".agents",
+  ".gsd",
+  ".bg-shell",
+  ".mcp.json",
+  "skills-lock.json",
 ]
-
-[lib]
-name = "dm_database_parser_sqllog"
-path = "src/lib.rs"
-crate-type = ["lib"]
-
-[profile.release]
-lto = "fat"
-codegen-units = 1
-
-[dependencies]
-log = "0.4"
-memchr = "2.7.6"
-thiserror = "2.0.17"
-encoding = "0.2"
-tokio = { version = "1", features = ["rt", "sync"], optional = true }
-
-[dev-dependencies]
-env_logger = { version = "0.11", default-features = false }
-criterion = { version = "0.5", features = ["html_reports", "plotters"] }
-tempfile = "3.8"
-# tokio in dev-deps is unconditional — dev-deps are not exposed to crate consumers.
-# Published lib builds without --features async remain tokio-free for users.
-# Cargo does not support feature-gating dev-dependencies, so this is intentional.
-tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
 # dep:tokio syntax (stable since Rust 1.60/Cargo 1.60) is idiomatic:
@@ -57,6 +31,31 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # declared in [dependencies] (features = ["rt"]) without redundancy.
 async = ["dep:tokio"]
 
+[lib]
+crate-type = ["lib"]
+name = "dm_database_parser_sqllog"
+path = "src/lib.rs"
+
 [[bench]]
-name = "parser_benchmark"
 harness = false
+name = "parser_benchmark"
+
+[dependencies]
+encoding = "0.2"
+log = "0.4"
+memchr = "2.7.6"
+thiserror = "2.0.17"
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports", "plotters"] }
+env_logger = { version = "0.11", default-features = false }
+tempfile = "3.8"
+# tokio in dev-deps is unconditional — dev-deps are not exposed to crate consumers.
+# Published lib builds without --features async remain tokio-free for users.
+# Cargo does not support feature-gating dev-dependencies, so this is intentional.
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
